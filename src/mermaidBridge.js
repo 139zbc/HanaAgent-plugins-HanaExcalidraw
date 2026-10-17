@@ -203,6 +203,11 @@ export function installMermaidBridge({
       await beforeConvert?.();
     } catch (err) {
       log.warn("[excalidraw] mermaid: could not flush pending edits:", err?.message || err);
+      await storage.set(RESULT_KEY, {
+        token: request.token, at: Date.now(), ok: false, reason: "unsaved-edits",
+        error: String(err?.message || err),
+      });
+      return;
     }
 
     let outcome;

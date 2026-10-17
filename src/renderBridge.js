@@ -114,7 +114,7 @@ export async function runRender({ boardId = null, scale = 1, ctx }) {
 
   let produced;
   try {
-    produced = await exportPng(live, resolved.appState ?? {}, scale);
+    produced = await exportPng(live, resolved.appState ?? {}, scale, resolved.files ?? {});
   } catch (err) {
     return { ok: false, boardId: board, reason: "export-failed", error: String(err?.message || err).slice(0, 300) };
   }
@@ -170,6 +170,7 @@ export function installRenderBridge({
   // Two bridges in one process (as the tests have, and as a mis-mount briefly would)
   // must be two competitors, not one identity claiming on its own behalf twice.
   const pageId = `p${Math.random().toString(36).slice(2, 10)}`;
+  const inFlight = new Set();
 
   const handle = async () => {
     if (disposed) return;
@@ -201,14 +202,17 @@ export function installRenderBridge({
     } catch {
       /* nothing processed yet */
     }
-    if (handled?.token === request.token) return;
-    await storage.set(HANDLED_KEY, { token: request.token, at: Date.now() });
+    if (handled?.token === request.token || inFlight.has(request.token)) return;
+    inFlight.add(request.token);
 
     // Two pages can answer; let one of them do it. See `CLAIM_KEY`.
     await storage.set(CLAIM_KEY, { token: request.token, by: pageId, at: Date.now() });
     await delay(60 + Math.floor(Math.random() * 90));
     const claim = await storage.get(CLAIM_KEY).catch(() => null);
-    if (claim?.token === request.token && claim.by !== pageId) return;
+    if (disposed || claim?.token !== request.token || claim.by !== pageId) {
+      inFlight.delete(request.token);
+      return;
+    }
 
     let outcome;
     try {
@@ -227,9 +231,11 @@ export function installRenderBridge({
 
     try {
       await storage.set(RENDER_RESULT_KEY, { token: request.token, at: Date.now(), ...outcome });
+      await storage.set(HANDLED_KEY, { token: request.token, at: Date.now() });
     } catch (err) {
       log.warn("[excalidraw] render: could not write result:", err?.message || err);
     }
+    inFlight.delete(request.token);
     track?.(outcome.ok ? "board:rendered" : "board:render-failed", {
       boardId: outcome.boardId ?? null,
       source: outcome.source ?? null,

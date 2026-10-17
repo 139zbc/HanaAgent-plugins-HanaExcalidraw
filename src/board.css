@@ -51,6 +51,48 @@ body,
   --focus-highlight-color: var(--accent, #6965db);
 }
 
+/* Autosave is a quiet bottom status, clear of the top drawing toolbar.
+   Pointer events pass through except on the explicit failure retry button. */
+.board-save-status {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 180px);
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--bg, #fff);
+  color: var(--text-secondary, #64748b);
+  font: 12px/1.5 var(--font-ui, system-ui, sans-serif);
+  pointer-events: none;
+}
+.board-save-status__dot {
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+.board-save-status--failed { color: #b45309; }
+.board-save-status__retry {
+  pointer-events: auto;
+  border: 0;
+  padding: 2px 5px;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+.board-save-status__retry:focus-visible { outline: 2px solid var(--accent, #6965db); }
+@media (max-width: 600px) {
+  .board-save-status { bottom: 76px; max-width: calc(100% - 32px); }
+}
+
 /* Appears when another writer (the agent) changed the board under us. */
 .board-banner {
   position: absolute;

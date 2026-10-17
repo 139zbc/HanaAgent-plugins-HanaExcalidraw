@@ -324,6 +324,7 @@ function Sidebar() {
   const [composer, setComposer] = useState(null);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef(null);
+  const composerCommitted = useRef(null);
   const listRef = useRef(null);
   /**
    * The live drag, in a ref rather than state.
@@ -464,10 +465,12 @@ function Sidebar() {
    * then staring at the old board is a small betrayal.
    */
   const submitComposer = useCallback(() => {
-    if (!composer || busy) return;
+    if (!composer || busy || composerCommitted.current === composer) return;
+    composerCommitted.current = composer;
     const value = (composer.value || "").trim();
     if (!value) {
-      setError("名字不能为空");
+      setComposer(null);
+      setError("");
       return;
     }
     if (composer.kind === "rename") {
@@ -497,6 +500,10 @@ function Sidebar() {
         // row their eye is already on, rather than whatever used to be first.
         const at = boards.findIndex((b) => b.id === boardId);
         const neighbour = at >= 0 ? boards[at + 1] || boards[at - 1] : null;
+        if (boardId === activeId) {
+          await sendBoardCommand({ kind: "delete", boardId, nextBoardId: neighbour?.id ?? null });
+          return;
+        }
         const res = await deleteBoard(boardId);
         if (res?.ok) {
           // Only the board that was on the canvas gets the canvas moved. Taking
@@ -789,20 +796,22 @@ function Sidebar() {
     if (!composer) return;
     inputRef.current?.focus();
     inputRef.current?.select();
-  }, [composer]);
+  }, [composer?.kind, composer?.boardId]);
 
   const onComposerKey = useCallback(
     (event) => {
+      if (event.nativeEvent?.isComposing || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
         submitComposer();
       } else if (event.key === "Escape") {
         event.preventDefault();
+        composerCommitted.current = composer;
         setComposer(null);
         setError("");
       }
     },
-    [submitComposer],
+    [submitComposer, composer],
   );
 
   /* ---- the menu, per row ---------------------------------------------- */
@@ -938,7 +947,12 @@ function Sidebar() {
             type="button"
             className="bp-iconBtn"
             disabled={busy || !!composer}
-            onClick={() => setComposer({ kind: "new", value: "" })}
+            onClick={() => {
+              const titles = new Set(boards.map((b) => b.title));
+              let n = 1;
+              while (titles.has(`白板（${n}）`) || titles.has(`白板(${n})`)) n++;
+              setComposer({ kind: "new", value: `白板（${n}）` });
+            }}
             title="新建画板"
             aria-label="新建画板"
           >
@@ -968,10 +982,25 @@ function Sidebar() {
         data-panel-section="board-list"
         data-dragging={dropAt !== null || undefined}
       >
-        {rows.length === 0 ? (
+        {composer?.kind === "new" && (
+          <div className="bp-row bp-row--editing">
+            <input ref={inputRef} className="bp-input bp-inlineName" aria-label="新白板名称"
+              value={composer.value} maxLength={60}
+              onChange={(e) => setComposer((c) => c ? { ...c, value: e.target.value } : c)}
+              onKeyDown={onComposerKey} onBlur={submitComposer} />
+          </div>
+        )}
+        {rows.length === 0 && !composer ? (
           <div className="bp-text">还没有画板</div>
         ) : (
-          rows.map((row) => (
+          rows.map((row) => composer?.kind === "rename" && composer.boardId === row.id ? (
+            <div className="bp-row bp-row--editing" key={row.id}>
+              <input ref={inputRef} className="bp-input bp-inlineName" aria-label="白板名称"
+                value={composer.value} maxLength={60}
+                onChange={(e) => setComposer((c) => c ? { ...c, value: e.target.value } : c)}
+                onKeyDown={onComposerKey} onBlur={submitComposer} />
+            </div>
+          ) : (
             <button
               type="button"
               className="bp-row"
@@ -1012,39 +1041,6 @@ function Sidebar() {
         )}
         {dropAt !== null && <div className="bp-dropLine" style={{ top: `${dropAt}px` }} aria-hidden="true" />}
       </div>
-
-      {composer && (
-        <div className="bp-composer">
-          <label className="bp-composerLabel" htmlFor="bp-composer-input">
-            {composer.kind === "rename" ? "新的名字" : "新画板的名字"}
-          </label>
-          <div className="bp-composerRow">
-            <input
-              id="bp-composer-input"
-              ref={inputRef}
-              className="bp-input"
-              value={composer.value}
-              maxLength={60}
-              placeholder={composer.kind === "rename" ? "给这块画板起个名字" : "例如：接口时序草图"}
-              onChange={(e) => setComposer((c) => (c ? { ...c, value: e.target.value } : c))}
-              onKeyDown={onComposerKey}
-            />
-            <button type="button" className="bp-action" disabled={busy} onClick={submitComposer}>
-              确定
-            </button>
-            <button
-              type="button"
-              className="bp-action"
-              onClick={() => {
-                setComposer(null);
-                setError("");
-              }}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      )}
 
       {error && <div className="bp-error">{error}</div>}
 

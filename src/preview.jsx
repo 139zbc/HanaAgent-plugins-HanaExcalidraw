@@ -1,48 +1,44 @@
 import { createRoot } from "react-dom/client";
+import { hana } from "@hana/plugin-sdk";
 import ExcalidrawBoard from "./ExcalidrawBoard.jsx";
-import { readPreviewBoard } from "./boardClient.js";
+import { loadBoardSummary } from "./boardClient.js";
 
-/**
- * The in-chat preview entry.
- *
- * Mounted by the `board-preview` card, which `contributes.messageRenderers` maps
- * the `board-preview` custom type onto. That is what `board_share` posts, so the
- * message a user sees beside a diagram is this page.
- *
- * Two constraints shape it:
- *
- *   - **The host passes nothing to this iframe.** A messageRenderer card gets no
- *     payload and no query string, and the card's `route` has to keep matching
- *     the manifest's declared `route` exactly, so neither of the two places a
- *     message could normally travel is available. The board id comes from App
- *     storage instead: `ui:sharedBoard` (written by `board_share`) and
- *     `ui:activeBoard` (written when the user picks a board), newest first.
- *     Reading only the second one showed the board the *user* was on, which is
- *     the right answer only when the agent drew on that same board — a card
- *     titled with one board and painting another, silently.
- *   - **It must be read-only.** Rendering the normal card would offer a toolbar,
- *     a dock and a function panel inside a chat stream, and edits made there
- *     would have nowhere sensible to go. `readOnly` turns all of that off.
- *
- * The board id is resolved *before* mounting, because `ExcalidrawBoard` reads it
- * once during its first render (开发记录 R13) and a late-arriving id would paint
- * the wrong board first.
- */
+// A stream card has no verified initial board payload. Never infer its identity
+// from global 'last shared' state: delayed mounts would display the wrong board.
 async function main() {
   const root = document.getElementById("root");
   if (!root) return;
   if (window.__boardDiag) window.__boardDiag.module = true;
-
-  let boardId = "main";
+  hana.ready();
+  const reactRoot = createRoot(root);
+  const mount = (id) => reactRoot.render(<ExcalidrawBoard boardId={id} readOnly />);
   try {
-    // Falls back to `main` when nothing has been shared or opened yet, so the
-    // card renders a board rather than an error.
-    boardId = (await readPreviewBoard()) || "main";
+    const result = await hana.state.get("previewBoardId");
+    const id = result?.value ?? result?.state?.previewBoardId;
+    if (typeof id === "string" && id) { mount(id); return; }
   } catch (err) {
-    console.warn("[excalidraw] preview could not resolve its board:", err?.message || err);
+    console.warn("[excalidraw] preview instance state unavailable:", err);
   }
-
-  createRoot(root).render(<ExcalidrawBoard boardId={boardId} readOnly />);
+  const showPicker = async () => {
+    try {
+      const boards = await loadBoardSummary();
+      reactRoot.render(<div style={{ padding: 24, fontFamily: "sans-serif" }}>
+        <p>选择这张预览卡要展示的画板。选择只属于当前卡片。</p>
+        {boards.map((board) => <button key={board.id} style={{ display: "block", margin: "8px 0" }}
+          onClick={async () => {
+            try {
+              await hana.state.set("previewBoardId", board.id);
+              mount(board.id);
+            } catch (err) {
+              reactRoot.render(<div style={{ padding: 24 }}>无法保存卡片的画板选择，请重开预览后重试。</div>);
+            }
+          }}>{board.title}</button>)}
+        {!boards.length && <p>还没有可预览的画板。</p>}
+      </div>);
+    } catch (err) {
+      reactRoot.render(<div style={{ padding: 24 }}><p>画板列表读取失败。</p><button onClick={showPicker}>重试</button></div>);
+    }
+  };
+  await showPicker();
 }
-
 main();

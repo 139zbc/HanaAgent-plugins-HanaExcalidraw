@@ -1,7 +1,7 @@
 {
   "name": "excalidraw-board",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "把 Excalidraw 嵌进 HanaAgent 的白板：用户直接画，Agent 也能创建和编辑。",
   "scripts": {

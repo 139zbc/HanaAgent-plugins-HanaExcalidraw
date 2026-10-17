@@ -484,6 +484,9 @@ body {
  * pinned rather than appended so it never moves the buttons out from under the
  * pointer that opened it.
  */
+.bp-row--editing { cursor: text; }
+.bp-inlineName { width: 100%; min-width: 0; box-sizing: border-box; }
+
 .bp-composer {
   display: flex;
   flex-direction: column;

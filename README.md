@@ -6,6 +6,13 @@
  - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
  - App id `hana-excalidraw` ｜ 当前版本 `1.3.0` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
+## 最近更新（1.3.0）
+
+- **包体从 108 MB 降到 21 MB。** SDK 改为从 App 自带的目录解析，不再随包携带 `node_modules`。
+- **应用中心只留一张卡片。** 「白板预览」不再作为独立卡片出现；对话里的白板预览卡由 Agent 投出，不受影响。
+- **侧栏对齐对话目录。** 条目改为两行（标题 + 「来源 · 时间」），行右侧新增重命名与删除按钮，鼠标移入该行时显示。
+- **预览卡在画布左上角显示当前画板名。**
+
 
 ---
 <img width="3260" height="1755" alt="image" src="https://github.com/user-attachments/assets/e4ce5bfe-e412-4c55-9808-4e6336010e80" />

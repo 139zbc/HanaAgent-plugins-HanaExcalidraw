@@ -15,8 +15,18 @@
  *   npm install          # 自动：preinstall 会先跑这个脚本
  *   node fetch-hana-sdk.mjs   # 手动：只补 sdk/，不装任何东西
  *   HANA_HOME=/custom/.hanako npm install   # 指定 HanaAgent 根目录
+ *
+ * 脚本做两件事：
+ *   1. 把两个 `.tgz` 拷到 `sdk/`，让 `package.json` 的 `file:` 依赖能被 `npm install` 解析；
+ *   2. 把 `hana-app-sdk.tgz` 里的 `package/dist/*` **平铺**解到 `sdk/`，供 `index.js` 以
+ *      `./sdk/app-contract/server-client.js` 直接引用。
+ *
+ * 第 2 步是发布包不依赖 node_modules 的前提：这样 `node_modules/` 就退化成纯构建缓存，
+ * 打包时可以整块剔除（发布体积从 108 MB 降到约 23 MB）。解出的结构与官方脚手架
+ * `create_hana_app.py` 的 `copy_app_sdk()` 一致。
  */
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +38,66 @@ const DEST = join(ROOT, "sdk");
 
 /** 两个必需文件，与 `package.json` 的 `file:` 依赖一一对应。 */
 const FILES = ["hana-app-sdk.tgz", "hana-plugin-sdk-0.0.0.tgz"];
+
+/** `index.js` 引用的那一个文件。存在即视为 SDK 已展开。 */
+const ENTRY = join("app-contract", "server-client.js");
+
+/**
+ * 从 `.tgz` 里取出 `package/dist/` 下的文件，平铺写进 `sdk/`。
+ *
+ * 自己解 tar 而不调外部 `tar`：这个脚本是 `preinstall`，在别人的机器上跑，
+ * 多一个外部命令就多一条失败路径，而失败的表现是"装不上"且报错指向用户看不懂的东西。
+ * tar 格式只用到三处定长字段，这里够用；遇到 GNU longname（typeflag `L`）跟着读，
+ * 遇到前缀拆分（prefix 字段）也拼回去——SDK 里没有超长路径，但拼错会静默少文件。
+ *
+ * 只取 `package/dist/` 前缀，其余（`package.json` 等）不落盘：平铺后目录名就是
+ * `dist/`，留着 `package.json` 反而会让人以为这里是 npm 包。
+ */
+function unpackSdkDist(tgzPath, dest) {
+  const buf = gunzipSync(readFileSync(tgzPath));
+  const BLOCK = 512;
+  let offset = 0;
+  let pendingLongName = null;
+  let written = 0;
+
+  const field = (start, len) =>
+    buf.subarray(offset + start, offset + start + len).toString("utf8").replace(/\0.*$/, "").trim();
+
+  while (offset + BLOCK <= buf.length) {
+    // 连续两个空块是文件结束标记。
+    if (buf.subarray(offset, offset + BLOCK).every((b) => b === 0)) break;
+
+    const size = parseInt(field(124, 12) || "0", 8);
+    const type = String.fromCharCode(buf[offset + 156] || 0x30);
+    const dataStart = offset + BLOCK;
+    const dataEnd = dataStart + size;
+
+    if (type === "L") {
+      // GNU long name：文件名存在数据块里，作用在下一个条目上。
+      pendingLongName = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
+    } else if (type === "0" || type === "\0") {
+      const name = pendingLongName || field(0, 100) + field(345, 155);
+      pendingLongName = null;
+      const prefix = "package/dist/";
+      if (name.startsWith(prefix)) {
+        const rel = name.slice(prefix.length);
+        // 不信任归档内容：越界路径写出去会落到 sdk/ 之外。
+        if (rel && !rel.includes("..") && !rel.startsWith("/")) {
+          const target = join(dest, rel);
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, buf.subarray(dataStart, dataEnd));
+          written++;
+        }
+      }
+    } else if (type !== "5") {
+      pendingLongName = null;
+    }
+
+    // size 记录的是数据块长度，向上取整到 512 的倍数才是下一条记录的位置。
+    offset = dataStart + Math.ceil(size / BLOCK) * BLOCK;
+  }
+  return written;
+}
 
 /**
  * 本机 HanaAgent 根目录。
@@ -49,10 +119,14 @@ function main() {
   const home = hanaHome();
   const source = sdkSource(home);
 
-  // 已经齐了就什么都不做——重装依赖时不该覆盖一份人工替换过的 sdk/。
-  const present = FILES.filter((name) => existsSync(join(DEST, name)));
-  if (present.length === FILES.length) {
-    console.log(`[fetch-hana-sdk] sdk/ 里已齐（${present.length}/${FILES.length}），跳过。`);
+  // `.tgz` 齐了 **且** SDK 已展开，就算完成。`index.js` 要的是展开后的那份，
+  // npm 要的是 `.tgz`，两者分开判，否则会出现“依赖能装但 App 起不来”的中间态。
+  const tgzPresent = FILES.filter((name) => existsSync(join(DEST, name)));
+  const entryPresent = existsSync(join(DEST, ENTRY));
+  if (tgzPresent.length === FILES.length && entryPresent) {
+    console.log(
+      `[fetch-hana-sdk] sdk/ 已齐（tgz ${tgzPresent.length}/${FILES.length}，已展开），跳过。`,
+    );
     return 0;
   }
 
@@ -90,7 +164,23 @@ function main() {
       ).toFixed(1)} KB）`,
     );
   }
-  console.log(`[fetch-hana-sdk] 取自 ${home}；这两个文件不进版本库（见 .gitignore）。`);
+
+  // 平铺展开：让 `index.js` 的 `./sdk/app-contract/server-client.js` 有东西可引。
+  const unpacked = unpackSdkDist(join(DEST, FILES[0]), DEST);
+  if (!existsSync(join(DEST, ENTRY))) {
+    console.error(
+      `[fetch-hana-sdk] 解包完成但缺少 sdk/${ENTRY}，index.js 会解析失败。\n` +
+        "  装的 SDK 版本可能与本插件不匹配，更新 HanaAgent 后重试。",
+    );
+    return 1;
+  }
+  console.log(
+    `[fetch-hana-sdk] 已展开 ${unpacked} 个文件到 sdk/（package/dist/ 平铺，index.js 直接引用）。`,
+  );
+
+  console.log(
+    `[fetch-hana-sdk] 取自 ${home}；这两个文件不进版本库（见 .gitignore），但会进发布包。`,
+  );
   return 0;
 }
 

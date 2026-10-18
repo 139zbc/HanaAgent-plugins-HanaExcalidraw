@@ -1,4 +1,8 @@
-import { defineApp } from "@hana/app-sdk";
+// SDK 从 App 自带的 `sdk/` 解析，不走 node_modules。理由：发布包里带 node_modules
+// 会把 238 MB 构建缓存塞进每个安装，而运行期真正需要的只有这一个文件。
+// `sdk/app-contract/server-client.js` 由 `fetch-hana-sdk.mjs` 从本机 HanaAgent 的
+// `hana-app-sdk.tgz` 平铺解出（与官方脚手架同一套结构）。
+import { defineApp } from "./sdk/app-contract/server-client.js";
 import { registerBoardRoutes } from "./lib/boardRoutes.js";
 import { registerBoardTools } from "./lib/tools.js";
 

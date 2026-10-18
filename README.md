@@ -4,7 +4,7 @@
 
  - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
  - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
- - App id `hana-excalidraw` ｜ 当前版本 `1.2.1` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+ - App id `hana-excalidraw` ｜ 当前版本 `1.2.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
 
 ---
@@ -71,7 +71,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 | --- | --- | --- |
 | `board_check` | `boardId` | 纯静态结构检查：箭头两端是否真的绑定、标签是否真的绑在容器里、绑定有没有指向不存在的元素、`points` 首点是否合法。**不需要打开卡片，也不花钱** |
 | `board_render` | `boardId` | 把画板渲染成 PNG 并返回文件路径，Agent 读回来看图。返回值里会说明图源是 `live`（实时画布）还是 `disk`（保存的文件） |
-| `board_share` | `boardId`、`note` | 创建只读预览卡；首次需在卡内选择画板，选择按卡实例保存 |
+| `board_share` | `boardId`、`note` | 创建只读预览卡；首次需在卡内选择画板，选择按卡实例落盘，退出再进仍是这一张 |
 
 ### Mermaid 画图
 
@@ -135,9 +135,9 @@ npm run build        # Vite 构建，产物输出到 ui/
 npm run validate     # 官方静态校验
 ```
 
-- `@hana/app-sdk` 与 `@hana/plugin-sdk` 由 HanaAgent 发行版以 `.tgz` 携带（`<HANA_HOME>/skills/hana-app-creator/assets/sdk/`）。`package.json` 用 `file:./sdk/…` 引用它们，而 `sdk/` 不入库；`npm install` 会先跑 `preinstall`（`fetch-hana-sdk.mjs`）把这两个文件从**你本机的 HanaAgent** 取到 `sdk/`。所以前提只有一个：装了 HanaAgent。HanaAgent 装在非常规位置时用 `HANA_HOME=/path/to/.hanako npm install`，或手动执行 `npm run sdk:fetch`。
+- `@hana/app-sdk` 与 `@hana/plugin-sdk` 由 HanaAgent 发行版以 `.tgz` 携带（`<HANA_HOME>/skills/hana-app-creator/assets/sdk/`）。`package.json` 用 `file:./sdk/…` 引用它们，而 `sdk/` 不入库；`npm install` 会先跑 `preinstall`（`fetch-hana-sdk.mjs`）把这两个 tgz 从**你本机的 HanaAgent** 取到 `sdk/`，并把 `hana-app-sdk.tgz` 里的 `package/dist/*` 平铺解到 `sdk/`。所以前提只有一个：装了 HanaAgent。HanaAgent 装在非常规位置时用 `HANA_HOME=/path/to/.hanako npm install`，或手动执行 `npm run sdk:fetch`。
 - 构建产物必须落在 `ui/`，宿主从 `/api/apps/hana-excalidraw/ui` 这个静态基址加载资源。
-- `node_modules/` **必须随打包产物携带**：安装时宿主不会跑 `npm install`（所以它不进版本库，但会进 zip）。
+- **`node_modules/` 不进打包产物**（v1.2.3 起）。运行期的 SDK 由 `index.js` 从 `./sdk/app-contract/server-client.js` 解析，`node_modules` 退化为纯构建缓存。打包器不提供排除选项，所以打包要先 `robocopy` 到暂存目录（目录名必须字面等于 app id）并排除 `node_modules` 与 `.git`，再对暂存目录打包。
 - 入口 html（`board.html` / `preview.html` / `sidebar.html` / `standalone.html`）必须放在**插件根目录**，不能进子目录，否则构建产物的相对路径会让 manifest 里的 `route` 指空。
 - 校验脚本走宿主 app 工具链（`%HANA_APP_TOOLS_ROOT%\scripts\validate-app.mjs`）
 
@@ -271,7 +271,7 @@ Agent 用的就是下面这些工具。先读：
 | --- | --- |
 | 宿主 HanaAgent | `minAppVersion: 0.1028.0` |
 | Manifest | `manifestVersion: 2`（v2 App） |
-| Hana App SDK | `@hana/app-sdk` 0.1050.9 / `@hana/plugin-sdk` 0.0.0（均 Apache-2.0）——**不在 npm 上**，随 HanaAgent 发行版以 `.tgz` 提供，`npm install` 时自动取到 `sdk/` |
+| Hana App SDK | `@hana/app-sdk` 0.1050.9 / `@hana/plugin-sdk` 0.0.0（均 Apache-2.0）——**不在 npm 上**，随 HanaAgent 发行版以 `.tgz` 提供，`npm install` 时自动取到 `sdk/`；运行期入口直接从 `sdk/app-contract/server-client.js` 解析 |
 | Excalidraw | `@excalidraw/excalidraw` 锁定 `0.18.1`（MIT，ESM） |
 | Mermaid | 画流程图 / 时序图等；每种图一个懒加载分块，不进首屏 |
 | React | `react` / `react-dom` `19.2.0`（Excalidraw 的 peer 范围 17/18/19） |
@@ -282,8 +282,8 @@ Agent 用的就是下面这些工具。先读：
 几条硬性事实：
 
 - **离线可用。** 卡片页面没有外网权限，字体（9 个族、234 个子集文件）与其他静态资源全部自托管，运行时不请求外部 CDN。
-- **`node_modules` 随包携带**，安装时不执行 `npm install`。
-- **包体积在 100 MB 量级**，大头是 `node_modules` 和自托管字体。
+- **`node_modules` 不随包携带**（v1.2.3 起），安装时不执行 `npm install`；运行期只依赖 App 自带的 `sdk/`。
+- **包体积在 21 MB 量级**（v1.2.3），大头是自托管字体与 Excalidraw 构建产物。v1.2.2 及以前因为随包携带 `node_modules`，包体在 100 MB 量级。
 
 ---
 
@@ -356,10 +356,10 @@ Mermaid 的排版要在真实浏览器里做，白板卡片得开着。打开白
 ├─ skills/excalidraw/SKILL.md       # 随包 skill
 ├─ assets/                          # 应用图标与卡片封面（封面由构建拷进 ui/assets/）
 ├─ package.json / package-lock.json / vite.config.mjs
-├─ fetch-hana-sdk.mjs                # preinstall：从本机 HanaAgent 取 SDK tgz 到 sdk/
+├─ fetch-hana-sdk.mjs                # preinstall：从本机 HanaAgent 取 SDK tgz 到 sdk/，并平铺解出 sdk/app-contract/
 ├─ ui/                              # 构建产物（npm run build 生成，不入版本库）
-├─ node_modules/                    # 依赖（不入版本库，但进打包产物）
-└─ sdk/                             # HanaAgent SDK 的 tgz（不入版本库，见 .gitignore）
+├─ node_modules/                    # 依赖（纯构建缓存，不入版本库，也不进打包产物）
+└─ sdk/                             # HanaAgent SDK：tgz + 平铺解出的 dist（不入版本库，见 .gitignore）
 ```
 
 ---

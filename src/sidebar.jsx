@@ -830,8 +830,12 @@ function Sidebar() {
    * later `const`, but a reader should not have to know that.
    */
   const confirmDelete = useCallback(
-    (board) => {
-      const at = menuAtRef.current || { x: 24, y: 96 };
+    (board, from) => {
+      // `from` is the trigger's own position — the row button passes it, the
+      // context menu does not and falls back to where the menu already is.
+      // Without it a confirmation opened from the row would land at the panel's
+      // default anchor, far from the trash icon that was just clicked.
+      const at = from || menuAtRef.current || { x: 24, y: 96 };
       setMenu({
         boardId: board.id,
         at,
@@ -898,25 +902,25 @@ function Sidebar() {
         return {
           id: b.id,
           title: b.title || b.id,
-          // The revision, not a shape breakdown.
+          // The host's conversation row runs a second line the way this does
+          // now: who it came from, then when, separated by a middot. `来源 ·
+          // 时间` is the same shape, and it is the line that tells you which of
+          // two same-named boards is the one you were just working on.
           //
-          // `rev` is per file: it starts at 1 on create and moves only on a
-          // scene write, so renaming or reordering a board does not touch it. In
-          // a list that makes it comparable across rows — one board sitting at
-          // r191 has churned, the one at r3 has barely been opened. A shape
-          // breakdown cannot be compared that way, and in 200px it was always
-          // truncated past the second kind anyway.
-          subtitle: `r${b.rev}`,
-          // The shapes are not thrown away, just moved out of the line: the row's
-          // tooltip. Zero pixels, and still one hover away.
+          // The revision that used to sit here moved into the tooltip. `rev` is
+          // per file and moves only on a scene write, so it reads as activity —
+          // but it is an internal counter, a person cannot compare it across
+          // rows, and it was never more than two characters wide in a column
+          // that now has to fit the timestamp too. The tooltip still carries
+          // it, alongside the shape breakdown.
+          subtitle: `${b.updatedBy === "agent" ? "AI" : "我"} · ${ago(b.updatedAt)}`,
+          rev: b.rev,
           shapes,
-          meta: ago(b.updatedAt),
-          badge:
-            b.id === activeId
-              ? { text: "当前", kind: "current" }
-              : b.updatedBy === "agent"
-                ? { text: "AI", kind: "ai" }
-                : null,
+          // No badge. The row already carries three kinds of state — the
+          // selected pill, the accent dot on the drag line, and the actions on
+          // hover — and a 「当前」 chip said the first of them a fourth time, in
+          // the one place the row's title had to give up width. The selected
+          // background is the marker; it was never in doubt.
           selected: b.id === activeId,
         };
       }),
@@ -1001,17 +1005,20 @@ function Sidebar() {
                 onKeyDown={onComposerKey} onBlur={submitComposer} />
             </div>
           ) : (
-            <button
-              type="button"
+            <div
               className="bp-row"
               key={row.id}
               data-panel-row={`board:${row.id}`}
               data-selected={row.selected || undefined}
               data-menu-open={menu?.boardId === row.id || undefined}
               data-dragged={draggingId === row.id || undefined}
-              disabled={busy}
-              title={`${row.title} · ${row.shapes} · 拖左侧手柄排序，右键可以重命名、找文件、删除`}
+              aria-current={row.selected ? "true" : undefined}
+              aria-disabled={busy || undefined}
+              role="button"
+              tabIndex={busy ? -1 : 0}
+              title={`${row.title} · r${row.rev} · ${row.shapes} · 左键打开，拖动排序，右键可以重命名、找文件、删除`}
               onClick={() => {
+                if (busy) return;
                 // A drag that just ended produces a click too. Without this the
                 // row both reorders and switches, and the user watches the canvas
                 // change to a board they were only trying to move.
@@ -1019,6 +1026,14 @@ function Sidebar() {
                   suppressClickRef.current = false;
                   return;
                 }
+                openBoard(row.id);
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                // Space scrolls the panel by default; the button role has to
+                // suppress it or the row jumps away under the keyboard.
+                e.preventDefault();
+                if (busy) return;
                 openBoard(row.id);
               }}
               onPointerDown={onRowPointerDown}
@@ -1029,14 +1044,56 @@ function Sidebar() {
                 <span className="bp-rowSubtitle">{row.subtitle}</span>
               </span>
               <span className="bp-rowTrailing">
-                <span className="bp-rowMeta">{row.meta}</span>
-                {row.badge && (
-                  <span className="bp-badge" data-kind={row.badge.kind}>
-                    {row.badge.text}
-                  </span>
-                )}
+                {/* Same placement and same reveal rule as the host's
+                    conversation rows: the actions live in the row's right-hand
+                    slot and appear only while the pointer is over the row. The
+                    slot is always reserved, so nothing shifts when they do. */}
+                <span className="bp-rowActions">
+                  <button
+                    type="button"
+                    className="bp-rowAction"
+                    disabled={busy}
+                    title="重命名"
+                    aria-label={`重命名「${row.title}」`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setComposer({ kind: "rename", boardId: row.id, value: row.title });
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none"
+                      stroke="currentColor" strokeWidth="1.8"
+                      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 20h9" />
+                      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="bp-rowAction"
+                    data-tone="danger"
+                    disabled={busy}
+                    title="删除"
+                    aria-label={`删除「${row.title}」`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      confirmDelete(row, { x: e.clientX, y: e.clientY });
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none"
+                      stroke="currentColor" strokeWidth="1.8"
+                      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M3 6h18" />
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      <path d="M10 11v6" />
+                      <path d="M14 11v6" />
+                    </svg>
+                  </button>
+                </span>
               </span>
-            </button>
+            </div>
           ))
         )}
         {dropAt !== null && <div className="bp-dropLine" style={{ top: `${dropAt}px` }} aria-hidden="true" />}

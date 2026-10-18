@@ -99,8 +99,15 @@ body {
   justify-content: space-between;
   gap: var(--space-8);
   padding: var(--space-6) var(--bp-gutter) var(--space-4);
-  font-family: var(--font-serif);
+  /* Sans, not the panel's serif. The serif here was transcribed from the host's
+   * *function panel*, which this document deliberately stopped imitating
+   * further down; what it now tracks is the left rail — and the rail's section
+   * headings are UI text like every other label in the column. Two typefaces
+   * in one 245px column is the kind of thing a screenshot catches and a spec
+   * does not. */
+  font-family: var(--font-ui);
   font-size: var(--fs-caption);
+  font-weight: 600;
   line-height: 1.5;
   color: var(--text-muted);
 }
@@ -216,6 +223,12 @@ body {
   align-items: center;
   gap: var(--space-10);
   width: 100%;
+  /* Lost when this stopped being a <button>. The UA stylesheet gives buttons
+   * border-box, divs get content-box — so `width: 100%` plus the padding below
+   * ran 16px past the panel and the panel grew a horizontal scrollbar under the
+   * export buttons. Explicit, because the next element to become a div here
+   * will hit it again. */
+  box-sizing: border-box;
   /* 8px on all four sides. The 6px vertical was measured against a single line
    * of text; with a title and a revision under it the pair had 6px of air above
    * and 6px below, which read as one block glued to its neighbours. 8px also
@@ -231,6 +244,11 @@ body {
   /* The default 1.2 set a Chinese title and a Latin revision nearly on top of
    * each other. */
   line-height: 1.45;
+  /* The row is no longer a <button>, so the weight that used to come from the
+   * UA stylesheet is declared here. 500, not 600: this is a label for a click,
+   * and the host's own rail rows carry no heavier. */
+  font-weight: 500;
+  font-family: var(--font-ui);
   color: var(--text);
   cursor: pointer;
   /* The whole row is the drag surface on a mouse, so a press-and-move would
@@ -242,10 +260,22 @@ body {
 }
 
 .bp-row:hover:not(:disabled) { background: var(--overlay-subtle); }
-.bp-row:disabled { color: var(--text-light); cursor: default; }
+/* `aria-disabled`, not `:disabled` — the row is a div. The busy state keeps the
+ * row in the list and keeps its tooltip readable; only its activation and its
+ * pointer go away. */
+.bp-row[aria-disabled="true"] { color: var(--text-light); cursor: default; }
+.bp-row[aria-disabled="true"]:hover { background: none; }
 .bp-row[data-selected] { background: var(--accent-light); }
-.bp-row[data-selected]:hover:not(:disabled) {
+.bp-row[data-selected]:hover:not([aria-disabled="true"]) {
   background: color-mix(in srgb, var(--accent) 13%, transparent);
+}
+
+/* The focus ring the row used to get from being a button. Inset, because the
+ * row already carries a radius and a 2px outset ring crosses into the panel's
+ * own padding. */
+.bp-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .bp-rowBody {
@@ -278,29 +308,84 @@ body {
   gap: var(--space-6);
 }
 
-.bp-rowMeta {
-  font-size: var(--fs-caption);
-  color: var(--text-light);
-  font-variant-numeric: tabular-nums;
+/*
+ * Per-row actions: rename and delete, in the row's right-hand slot.
+ *
+ * Hover, and only hover: the buttons appear while the pointer is over the row
+ * and are gone the moment it leaves. The host's conversation rows do the same,
+ * and the reason holds for a board list too — a column of permanently visible
+ * pencils and bins is a column of buttons, and it reads as a toolbar before it
+ * reads as a list. `selected` deliberately does not reveal them: the selected
+ * pill already marks that row, and a row that kept its buttons lit while the
+ * pointer was somewhere else looked stuck.
+ *
+ * The slot is always reserved, so showing them costs nothing: no text shift, no
+ * reflow of the list, no a different column width depending on where the
+ * pointer is.
+ *
+ * The cost, stated plainly: a keyboard user tabbing the list can no longer see
+ * these. `:focus-within` on the rule below is the one-word way to give them
+ * back without changing anything for the mouse.
+ *
+ * The context menu stays. These are a second door to the same two operations,
+ * not a replacement: the menu is the only path a pointer-less user has, and it
+ * still carries 「打开文件所在位置」, which has no icon here.
+ */
+.bp-rowActions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
 }
 
-.bp-badge {
-  min-width: 16px;
-  padding: 0 var(--space-4);
-  border-radius: calc(2px * var(--corner-radius-scale, 1));
+.bp-row:hover .bp-rowActions {
+  opacity: 1;
+}
+
+/* Touch has no hover. Leaving them at zero would strand rename and delete
+ * behind a long-press, which is exactly the gesture the drag already claims. */
+@media (hover: none) {
+  .bp-rowActions { opacity: 1; }
+}
+
+.bp-rowAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: none;
+  border-radius: calc(var(--radius-sm, 6px) * var(--corner-radius-scale, 1));
   corner-shape: squircle;
-  background: var(--border-muted);
-  font-size: var(--fs-caption);
-  line-height: 16px;
-  text-align: center;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
+  background: none;
+  color: var(--text-light);
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
 }
 
-.bp-badge[data-kind="ai"] {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+.bp-rowAction:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--overlay-subtle);
 }
+
+/* Delete is the only irreversible thing on the row, so its hover is the one
+ * place the destructive colour appears before the confirmation asks. */
+.bp-rowAction[data-tone="danger"]:hover:not(:disabled) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.bp-rowAction:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.bp-rowAction:disabled { opacity: 0.45; cursor: default; }
 
 .bp-pills {
   display: flex;

@@ -4,7 +4,7 @@
 
  - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
  - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
- - App id `hana-excalidraw` ｜ 当前版本 `1.2.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+ - App id `hana-excalidraw` ｜ 当前版本 `1.3.0` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
 
 ---

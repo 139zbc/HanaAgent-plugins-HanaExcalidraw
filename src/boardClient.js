@@ -1,6 +1,7 @@
 import { hana } from "@hana/plugin-sdk";
 import { unwrapStored } from "./storageValue.js";
 import { ACTIVE_BOARD_KEY, SHARED_BOARD_KEY } from "../lib/storageKeys.js";
+import { PARTIAL_RESOURCES } from "../lib/boardFiles.js";
 
 /**
  * Board API, called from the card page.
@@ -24,8 +25,49 @@ async function request(path, init) {
 }
 
 export async function loadBoard(boardId = DEFAULT_BOARD_ID) {
-  const { board } = await request(`/boards/${encodeURIComponent(boardId)}`);
-  return board ?? null;
+  const data = await request(`/boards/${encodeURIComponent(boardId)}`);
+  return interpretPullResponse(data, boardId).board;
+}
+
+/**
+ * Interpret a `GET /boards/:id` answer for a pull.
+ *
+ * `{ unchanged: true }` is the small conditional answer: the board is still at the
+ * revision the caller named, so there is nothing to paint. `{ board }` is the
+ * whole board, and `board` may be null — no such board, which the caller handles
+ * as a deletion and must never confuse with "unchanged". A response without the
+ * flag (an older backend that ignores `knownRev`) is a whole board, exactly what
+ * an unconditional pull always returned.
+ *
+ * Pure, so the three answers can be tested without a host to fetch from.
+ */
+export function interpretPullResponse(data, boardId, knownRev) {
+  const invalid = () => new Error('读取画板失败：响应格式无效');
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw invalid();
+  if (data.unchanged === true) {
+    if (!Number.isSafeInteger(knownRev) || knownRev < 0 || data.rev !== knownRev || Object.hasOwn(data, 'board')) throw invalid();
+    return { unchanged: true };
+  }
+  if (!Object.hasOwn(data, 'board')) throw invalid();
+  const { board } = data;
+  if (board === null) return { board: null };
+  if (!board || board.id !== boardId || !Number.isSafeInteger(board.rev) || board.rev < 0
+      || !Array.isArray(board.scene?.elements)) throw invalid();
+  return { board };
+}
+
+/**
+ * Read one board for a pull, naming the revision already on the canvas.
+ *
+ * With `knownRev` the backend answers `{ unchanged: true }` instead of the whole
+ * scene when the stored board is still at that revision. The backend still reads
+ * and parses the file to find out; what this saves is the transfer and the
+ * client-side parse of every element and image. Without `knownRev` (a forced
+ * pull) this is an ordinary `GET /boards/:id`.
+ */
+export async function loadBoardIfChanged(boardId, knownRev) {
+  const query = knownRev === undefined || knownRev === null ? "" : `?knownRev=${encodeURIComponent(String(knownRev))}`;
+  return interpretPullResponse(await request(`/boards/${encodeURIComponent(boardId)}${query}`), boardId, knownRev);
 }
 
 /** Load a board for `initialData`. Must never reject: Excalidraw would sit on its loading state forever. */
@@ -367,6 +409,22 @@ export async function readPreviewBoard() {
 }
 
 /**
+ * The request body of a scene save. Pure, so a test can check what the card sends
+ * without a host to fetch from.
+ *
+ * `resources` says how the backend must read `scene.files`: `PARTIAL_RESOURCES`
+ * by default (a caller that omits files keeps the stored board's images), or
+ * `COMPLETE_RESOURCES` when the sender's files pool is its whole set and a
+ * missing referenced image must stay missing.
+ */
+export function sceneSavePayload(scene, boardId = DEFAULT_BOARD_ID, updatedBy = "user", baseRev, { resources = PARTIAL_RESOURCES } = {}) {
+  if (baseRev !== null && (!Number.isSafeInteger(baseRev) || baseRev < 0)) {
+    throw new TypeError('保存需要有效的 baseRev，确认覆盖时须显式传 null');
+  }
+  return { scene, updatedBy, baseRev, boardId, resources };
+}
+
+/**
  * Persist the scene through the CAS route.
  *
  * The card autosaves, and Excalidraw fires onChange for reasons that are not the
@@ -374,19 +432,32 @@ export async function readPreviewBoard() {
  * last-writer-wins save therefore lets an open card silently overwrite whatever
  * anyone else wrote, which is exactly how an agent's diagram disappears.
  * Compare-and-set turns that into a visible conflict instead.
+ *
+ * `options.resources` is forwarded to the backend: the editor's own saves pass
+ * `COMPLETE_RESOURCES` because their `files` is the whole files pool, while the
+ * Mermaid bridge (which sends no files) leaves the default in place.
  */
-export async function saveBoardScene(scene, boardId = DEFAULT_BOARD_ID, updatedBy = "user", baseRev = null) {
+export async function saveBoardScene(scene, boardId = DEFAULT_BOARD_ID, updatedBy = "user", baseRev, options = {}) {
   const res = await hana.api.fetch(`/boards/${encodeURIComponent(boardId)}/scene/cas`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     // `boardId` is echoed in the body on purpose. The backend refuses when it
     // disagrees with the path, so content that belongs to one board cannot be
     // written into another even if the page gets its ids crossed.
-    body: JSON.stringify({ scene, updatedBy, baseRev, boardId }),
+    body: JSON.stringify(sceneSavePayload(scene, boardId, updatedBy, baseRev, options)),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `save -> ${res.status}`);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+  // A 200 is not proof the write landed: the body must say `ok: true` and name
+  // the revision it produced. Anything else is a contract failure — treating it
+  // as success let callers adopt an undefined rev and report "saved".
+  if (data?.ok !== true || !Number.isSafeInteger(data.rev) || data.rev < 0) {
+    const err = new Error(`save returned an invalid result: ${JSON.stringify(data)?.slice(0, 200)}`);
     err.status = res.status;
     err.payload = data;
     throw err;

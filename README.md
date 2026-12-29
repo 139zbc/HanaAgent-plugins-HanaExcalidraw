@@ -4,9 +4,19 @@
 
  - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
  - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
- - App id `hana-excalidraw` ｜ 当前版本 `1.3.0` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+ - App id `hana-excalidraw` ｜ 当前版本 `1.3.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
-## 最近更新（1.3.0）
+## 最近更新（1.3.2）
+
+- 大画板响应按需分块传输，每块不超过 64 KiB，避免整块 JSON 超过宿主源块限制导致加载失败。
+
+### 1.3.1
+
+- 多图白板的编辑变化检测不再重复序列化图片；未变化的同步请求只返回修订状态。
+- 修复图片资源重映射、并发同名改名、外部文件替换及冲突处理中可能出现的保存错误。
+- 草稿按画板索引读取，合并尚未执行的重复写入；摘要列表复用未变文件的摘要。
+
+### 1.3.0
 
 - **包体从 108 MB 降到 21 MB。** SDK 改为从 App 自带的目录解析，不再随包携带 `node_modules`。
 - **应用中心只留一张卡片。** 「白板预览」不再作为独立卡片出现；对话里的白板预览卡由 Agent 投出，不受影响。
@@ -67,7 +77,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
 | `board_get` | `boardId` | 读整块画板的图元和 `rev`。**任何修改前都必须先读** |
-| `board_write` | `elements`（必填）、`boardId`、`appState`、`baseRev` | 写完整图元列表（全量替换，不是增量补丁）。写完自带一次结构自检 |
+| `board_write` | `elements`（必填）、`baseRev`（必填）、`boardId`、`appState` | 写完整图元列表（全量替换，不是增量补丁）。写完自带一次结构自检 |
 | `board_draw_mermaid` | `mermaid`（必填）、`title`、`boardId`、`mode` | 用 Mermaid 画流程图 / 时序图 / 类图 / 状态图 / ER 图 / 甘特图 / 思维导图 |
 
 读写工具省略 `boardId` 时，仅当只有一张画板才自动选中；多张时需明确指定，空列表时先 `board_create`。写入不会隐式创建画板。
@@ -112,7 +122,7 @@ board_draw_mermaid  →  board_check（便宜：结构对不对）  →  board_r
 
 ### 并发与一致性
 
-- 每次写入都带 `baseRev`（乐观锁）。你读完之后如果有人改过，写入会被**拒绝**并返回当前 `rev`，而不是默默覆盖。
+- `board_write` 必须传 `baseRev`，正常写入使用 `board_get` 返回的 `rev`。版本过期会被拒绝并返回当前版本。只有用户明确确认强制覆盖时，才可显式传 `null` 跳过版本检查。
 - 冲突不自动合并。Agent 被拒后会重新读一次再改；你的手绘不会被合并逻辑搅乱。
 - 后端进程是画板内容的唯一写者，页面和工具走同一条写入路径。
 

@@ -24,6 +24,7 @@ import {
   deleteBoard,
   createBoard,
   loadBoard,
+  loadBoardIfChanged,
   loadBoardSummary,
   loadBoardScene,
   probePreview,
@@ -36,13 +37,13 @@ import {
   uploadExport,
 } from "./boardClient.js";
 import { exportAppState } from "./exportOptions.js";
-import { sceneFiles, requireImageFiles, prepareEditorImages } from "../lib/boardFiles.js";
+import { sceneFiles, requireImageFiles, prepareEditorImages, COMPLETE_RESOURCES } from "../lib/boardFiles.js";
 import { hostStorage, installMermaidBridge } from "./mermaidBridge.js";
 import { installRenderBridge } from "./renderBridge.js";
 import { MAX_ZOOM, MIN_ZOOM, steppedZoom, zoomPatch, zoomPercent } from "./zoom.js";
 import { resolveAppearance, syncHostThemeAttribute } from "./hostTheme.js";
 import { hana } from "@hana/plugin-sdk";
-import { createBoardSession } from "./boardSession.js";
+import { createBoardSession, canTakeRemote } from "./boardSession.js";
 import { createDraftStore } from "./draftStore.js";
 
 /**
@@ -183,7 +184,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const applyingScene = useRef(false);
   const retryTimer = useRef(0);
   const retryCount = useRef(0);
-  const myRev = useRef(0);
   /**
    * `flush`, forwarded.
    *
@@ -332,10 +332,11 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     const appState = restoreAppState(scene.appState ?? {}, null);
     // updateScene re-enters through onChange; swallow exactly that echo so the
     // autosave does not write the agent's own scene straight back (开发记录 R10).
-    session.current.baseline(elements, appState, files);
     applyingScene.current = true;
     try {
       editor.addFiles(Object.values(files));
+      // addFiles may normalize SVG data or reuse an existing file.
+      session.current.setBaseline(elements, appState, editor.getFiles());
       editor.updateScene({ elements, appState, captureUpdate: CaptureUpdateAction.NEVER });
     } finally {
       applyingScene.current = false;
@@ -515,7 +516,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     readyToEdit.current = false;
     session.current.detach();
     loadedBoardId.current = null;
-    myRev.current = 0;
     setActiveId(null);
     setLoadingScene(false);
     setConflictDraft(null);
@@ -544,14 +544,22 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       if (!target) return;
       const lease = session.current.lease();
       try {
-        const stored = await loadBoard(target);
+        // A non-forced pull names the revision already on the canvas, so a board
+        // that has not moved is answered with a tiny `{ unchanged: true }`
+        // instead of the whole scene. Forced pulls (first paint, after a Mermaid
+        // commit) always ask for the scene: they are about to paint it.
+        const pulled = await loadBoardIfChanged(target, opts.force ? undefined : session.current.state.rev);
         if (!session.current.valid(lease)) return;
-        const board = stored;
+        if (pulled.unchanged) return;
+        const board = pulled.board;
         if (!board) {
           detachDeletedBoard(target);
           return;
         }
-        if (!opts.force && board.rev === myRev.current) return;
+        // Still here for a whole-board answer from an older backend that ignores
+        // `knownRev`: the revision check is what keeps this page from repainting
+        // itself on every save signal.
+        if (!opts.force && board.rev === session.current.state.rev) return;
         if (session.current.state.saving) return;
         const decision = session.current.remote(board, lease);
         if (decision === "stale" || decision === "unchanged") return;
@@ -562,7 +570,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           return;
         }
         session.current.adopt(board);
-        myRev.current = board.rev;
         // Read once per board that lands, and only here: these two are the only
         // moments a board becomes the one on the canvas.
         currentTitleRef.current = board.title || target;
@@ -804,9 +811,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       return result;
     }
     if (result.ok) {
-      myRev.current = session.current.state.rev;
       retryCount.current = 0;
-      setStatus(`saved r${myRev.current}`);
+      setStatus(`saved r${session.current.state.rev}`);
       setSaveState(session.current.dirty() ? "pending" : "saved");
       if (!session.current.dirty()) void draftStore.current.remove(savingBoard, draftOwner.current).catch(() => {});
       if (result.kind === "saved") await pullRemote("saved");
@@ -851,11 +857,16 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     clearTimeout(saveTimer.current);
     clearTimeout(retryTimer.current);
     const lease = session.current.lease();
+    // What the click was made against. The read below is a round trip the user
+    // keeps drawing during, and a draft captured since is newer than the conflict
+    // being resolved: adopting the remote scene then would repaint over those
+    // strokes and delete the stored copy that was their only backup. Checked on
+    // return, before adopt / apply / remove.
+    const draft = session.current.state.draft;
     try {
       const board = await loadBoard(loadedBoardId.current);
-      if (!board || !session.current.valid(lease)) return;
+      if (!board || resolvingConflict.current || !canTakeRemote(session.current.state, lease, draft)) return;
       session.current.adopt(board);
-      myRev.current = board.rev;
       applyRemoteScene(board.scene);
       setConflictDraft(null);
       setSaveState("saved");
@@ -879,50 +890,22 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       track("board:conflict-abandoned", { boardId: draft.boardId, current: loadedBoardId.current });
       return;
     }
-    // And if the board is simply gone — deleted in another window, or by the
-    // agent — "keep mine" is answering a question about a file that no longer
-    // exists. Writing anyway would recreate it under the user's feet, and they
-    // would be told it saved onto something that was not there.
-    const stillThere = await loadBoard(draft.boardId).catch(() => null);
-    if (!stillThere) {
-      setStatus("画板已被删除");
-      setNotice({
-        label: "保存",
-        value: "画板已被删除",
-        delta: "内容还在画布上，没有写回",
-        tone: "danger",
-      });
-      track("board:conflict-vanished", { boardId: draft.boardId });
-      return;
-    }
+    const lease = session.current.lease();
     const scene = { elements: draft.elements, appState: draft.appState, files: draft.files };
     setStatus("saving");
     resolvingConflict.current = true;
     try {
-      const { rev, created } = await saveBoardScene(scene, draft.boardId, "user", null);
-      myRev.current = rev;
-      session.current.invalidate();
-      // Belt and braces: the check above closes almost the whole window, but a
-      // delete landing between the read and the write would still create a file,
-      // and the response is the only place that knows it happened.
-      if (created) {
-        setStatus("画板已被删除");
-        setNotice({
-          label: "保存",
-          value: "画板已被删除",
-          delta: "内容还在画布上，没有写回",
-          tone: "danger",
-        });
-        track("board:conflict-vanished", { boardId: draft.boardId, afterWrite: true });
-        return;
-      }
-      session.current.state.rev = rev;
-      session.current.state.conflict = false;
-      if (session.current.state.draft === draft) {
-        session.current.state.draft = null;
-        session.current.baseline(scene.elements, scene.appState, scene.files);
-      } else if (session.current.state.draft) {
-        session.current.state.draft.baseRev = rev;
+      // No pre-read here: the CAS save refuses a missing board itself (404
+      // `{ missing: true }`) and never recreates it, so the write is the check.
+      // The draft is the editor's whole files pool, and the save says so: a
+      // referenced image it no longer holds must not be refilled from disk.
+      const { rev } = await saveBoardScene(scene, draft.boardId, "user", null, { resources: COMPLETE_RESOURCES });
+      // A response that arrives after the user switched boards belongs to the
+      // board that is no longer on the canvas: leave the new board's revision,
+      // generation and status untouched.
+      if (!session.current.valid(lease)) return;
+      if (!session.current.finishSave(draft, rev)) return;
+      if (session.current.state.draft) {
         saveTimer.current = setTimeout(() => flushRef.current?.(), SAVE_DEBOUNCE_MS);
       }
       setConflictDraft(null);
@@ -932,6 +915,22 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       setStatus(`saved r${rev}`);
       track("board:conflict-forced", { rev, elements: scene.elements.length });
     } catch (err) {
+      // Same rule for failures: a late error must not paint a notice or status
+      // onto a board the user has already switched to.
+      if (!session.current.valid(lease)) return;
+      if (err?.status === 404) {
+        // The board was deleted in another window or by the agent. Keep the
+        // draft and say so; the server refused the write, nothing was created.
+        setStatus("画板已被删除");
+        setNotice({
+          label: "保存",
+          value: "画板已被删除",
+          delta: "内容还在画布上，没有写回",
+          tone: "danger",
+        });
+        track("board:conflict-vanished", { boardId: draft.boardId });
+        return;
+      }
       setStatus("save failed");
       setNotice({ label: "保存", value: "保存失败", delta: "冲突草稿已保留，请重试", tone: "danger" });
       console.warn("[excalidraw] forced save failed:", err);
@@ -991,7 +990,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    */
   const applyBoard = useCallback(
     async (next) => {
-      if (!next) return false;
+      // A failed switch must not invalidate a forced save that is still in flight.
+      if (!next || resolvingConflict.current) return false;
       const token = ++loadToken.current;
       session.current.invalidate();
       // Persist whatever the board being left has pending before walking away.
@@ -1030,7 +1030,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         setSaveState("saved");
         // Claim the canvas only now that there is a scene to put on it.
         loadedBoardId.current = next;
-        myRev.current = board.rev;
         currentTitleRef.current = board.title || next;
         setActiveId(next);
         applyRemoteScene(board.scene);
@@ -1160,7 +1159,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // elements: `initialData` resolved before the store had the scene, the
         // canvas stayed empty, a later read handed over a valid current revision,
         // and the next autosave was accepted. Content and revision now come from
-        // the same read; if the board is missing, `myRev` stays 0 and a save is
+        // the same read; if the board is missing, `session.rev` stays 0 and a save is
         // refused as a conflict instead of silently erasing anything.
         // A preview card is a board arriving too, and it has no autosave and no
         // switch: it paints once. It used to inherit the stored viewport, so
@@ -1201,7 +1200,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       // `pullRemote` would fetch the entire scene only to discover the revision
       // has not moved and return. That trade is worth it on every autosave, which
       // is to say: constantly.
-      if (pulse && pulse.boardId === loadedBoardId.current && pulse.rev === myRev.current) {
+      if (pulse && pulse.boardId === loadedBoardId.current && pulse.rev === session.current.state.rev) {
         return;
       }
       pullRemote("pulse");
@@ -1710,12 +1709,15 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
             // Recovery copies the selected snapshot; another window owns its
             // original and may still be editing it. Never delete that record.
             applyRemoteScene(draft);
-            session.current.state.draft = draft;
-            session.current.state.conflict = true;
-            setConflictDraft(draft);
+            // A stored draft carries no fingerprint — it is rebuilt here rather
+            // than persisted, because it references every image's data URL. The
+            // rebuilt draft is the one to keep everywhere, so that `takeLocal`
+            // still sees `state.draft === conflictDraft`.
+            const restored = session.current.recoverConflict(draft);
+            setConflictDraft(restored);
             setRecoverableDraft(null);
             setSaveState("conflict");
-            void draftStore.current.put(draft, draftOwner.current).catch(() => {
+            void draftStore.current.put(restored, draftOwner.current).catch(() => {
               setNotice({ label: "恢复", value: "草稿已恢复到画布", delta: "本地备份失败，原副本仍保留", tone: "warning" });
             });
           }}>恢复草稿</button>

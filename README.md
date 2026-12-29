@@ -4,9 +4,14 @@
 
  - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
  - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
- - App id `hana-excalidraw` ｜ 当前版本 `1.3.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+ - App id `hana-excalidraw` ｜ 当前版本 `1.3.3` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
-## 最近更新（1.3.2）
+## 最近更新（1.3.3）
+
+- 非法画板 ID 现在返回 400 错误体；不支持硬链接的文件系统也能新建和改名画板。
+- 大画板响应改为逐段输出，不再整份序列化；显示文件位置优先复用摘要缓存。
+
+### 1.3.2
 
 - 大画板响应按需分块传输，每块不超过 64 KiB，避免整块 JSON 超过宿主源块限制导致加载失败。
 

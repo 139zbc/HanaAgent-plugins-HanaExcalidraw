@@ -139,18 +139,14 @@ body,
  * Matched off `.board-shell[data-preview]`, set by the component, rather than a
  * body class, so a page can host more than one board without them fighting over
  * the document. */
-.board-shell[data-preview="true"] .App-menu,
-.board-shell[data-preview="true"] .App-menu_top,
-.board-shell[data-preview="true"] .App-menu_bottom,
-.board-shell[data-preview="true"] .FixedSideContainer,
-.board-shell[data-preview="true"] .FixedSideContainer_side_top,
+.board-shell[data-preview="true"] .exc-regions,
+.board-shell[data-preview="true"] .App-bottom-bar,
 .board-shell[data-preview="true"] .App-top-bar,
 .board-shell[data-preview="true"] .App-toolbar,
 .board-shell[data-preview="true"] .App-toolbar-container,
-.board-shell[data-preview="true"] .mobile-misc-tools-container,
 .board-shell[data-preview="true"] .dropdown-menu-button,
 .board-shell[data-preview="true"] .sidebar-trigger,
-.board-shell[data-preview="true"] .layer-ui__wrapper__top-right,
+.board-shell[data-preview="true"] .exc-region-top-right-content,
 .board-shell[data-preview="true"] .HintViewer {
   display: none !important;
 }

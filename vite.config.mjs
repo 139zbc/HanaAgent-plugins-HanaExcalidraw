@@ -6,8 +6,65 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(here, "ui");
+const EXCALIDRAW_DIST = resolve(here, "node_modules/@excalidraw/excalidraw/dist/prod");
 const FONT_SRC = resolve(here, "node_modules/@excalidraw/excalidraw/dist/prod/fonts");
 const FONT_DEST = join(OUT, "assets", "fonts");
+
+/**
+ * @excalidraw/excalidraw ships its Workers prebuilt next to pure helper chunks:
+ * subset-worker.chunk.js (+ its browser-side twin subset-shared.chunk.js and the
+ * harfbuzz subsetter they import) and png-worker.chunk.js. Left to Rollup's
+ * default chunking, the pure chunks they import get folded into browser chunks
+ * (the main Excalidraw chunk, or the plugin entry chunk carrying Vite's preload
+ * polyfill). A Worker has no `document` / `Element` / `window`, so importing the
+ * worker throws before it can answer; Excalidraw catches that and falls back to
+ * subsetting on the main thread, so the Worker path silently never works.
+ *
+ * So each `<name>-worker.chunk.js` found in the package gets its own chunk
+ * together with its `<name>-shared.chunk.js` twin (if any) and every chunk only
+ * they use. Chunks the browser entry (index.js) also imports statically — the
+ * tiny env/helper chunks — go into one separate pure chunk, so the many browser
+ * chunks needing them don't pull in a worker payload. Everything is derived from
+ * the package's own files, so content-hashed names are never hardcoded and no
+ * browser-only module is moved. Dynamic imports are not followed.
+ */
+const stripPath = (file) => file.replace(/\\/g, "/");
+const staticImportsOf = (code) =>
+  [...code.matchAll(/(?:^|[};\s])(?:import|export)\s*(?:[^"';]*?\bfrom\s*)?["'](\.\/[^"']+)["']/g)].map((m) => m[1]);
+function staticClosure(entry) {
+  const seen = new Set();
+  const pending = [stripPath(entry)];
+  while (pending.length) {
+    const file = pending.pop();
+    if (seen.has(file) || !existsSync(file)) continue;
+    seen.add(file);
+    for (const spec of staticImportsOf(readFileSync(file, "utf8"))) pending.push(stripPath(resolve(dirname(file), spec)));
+  }
+  return seen;
+}
+export function excalidrawWorkerManualChunks(distProd) {
+  const browserClosure = staticClosure(join(distProd, "index.js"));
+  const shared = new Set();
+  const owner = new Map();
+  const workerFiles = readdirSync(distProd)
+    .filter((f) => /^[\w-]+-worker\.chunk\.js$/.test(f))
+    .sort();
+  for (const file of workerFiles) {
+    const name = file.slice(0, -".chunk.js".length); // e.g. "subset-worker"
+    const own = staticClosure(join(distProd, file));
+    const twin = join(distProd, file.replace(/-worker\.chunk\.js$/, "-shared.chunk.js"));
+    if (existsSync(twin)) for (const t of staticClosure(twin)) own.add(t);
+    for (const mod of own) {
+      if (!mod.endsWith("/" + file) && browserClosure.has(mod)) shared.add(mod);
+      else if (!owner.has(mod)) owner.set(mod, name);
+    }
+  }
+  return (id) => {
+    const mod = stripPath(id).split("?")[0];
+    if (shared.has(mod)) return "excalidraw-worker-shared";
+    return owner.get(mod);
+  };
+}
 
 /** walk a directory tree and collect files by extension */
 function collect(dir, ext, acc = []) {
@@ -135,6 +192,9 @@ export default defineConfig({
         // the two are mutually exclusive — see sidebar.jsx for why the trade was
         // worth it (a context menu on a row, and a text field).
         sidebar: resolve(here, "sidebar.html"),
+      },
+      output: {
+        manualChunks: excalidrawWorkerManualChunks(EXCALIDRAW_DIST),
       },
     },
   },

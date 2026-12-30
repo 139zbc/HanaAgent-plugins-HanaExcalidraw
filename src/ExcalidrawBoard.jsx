@@ -5,8 +5,7 @@ import {
   convertToExcalidrawElements,
   restoreAppState,
   restoreElements,
-  exportToBlob,
-  exportToSvg,
+  exportScene,
 } from "@excalidraw/excalidraw";
 import { parseMermaidToExcalidraw } from "@excalidraw/mermaid-to-excalidraw";
 import "@excalidraw/excalidraw/index.css";
@@ -36,10 +35,16 @@ import {
   switchBoard,
   uploadExport,
 } from "./boardClient.js";
-import { exportAppState } from "./exportOptions.js";
+import { exportSceneConfig, renderScale } from "./exportOptions.js";
+import {
+  mergeRefreshedElements,
+  stickyNoteCluster,
+  stickyNotesNeedingLayout,
+  syncStickyNoteResizeIntent,
+} from "./stickyNotes.js";
 import { sceneFiles, requireImageFiles, prepareEditorImages, COMPLETE_RESOURCES } from "../lib/boardFiles.js";
-import { hostStorage, installMermaidBridge } from "./mermaidBridge.js";
-import { installRenderBridge } from "./renderBridge.js";
+import { cardInstanceIdFromContext, waitForCardInstanceId } from "./previewChoice.js";
+import { installTaskExecutor, subscribeTaskWake, waitForTaskBoardReady } from "./taskBridge.js";
 import { MAX_ZOOM, MIN_ZOOM, steppedZoom, zoomPatch, zoomPercent } from "./zoom.js";
 import { resolveAppearance, syncHostThemeAttribute } from "./hostTheme.js";
 import { hana } from "@hana/plugin-sdk";
@@ -55,9 +60,9 @@ import { createDraftStore } from "./draftStore.js";
  * paints them, which is the whole "agent draws, you keep drawing" loop.
  * Step 4 added the Function Panel, the in-chat preview, and export.
  *
- * Everything below is verified against the installed 0.18.1 type definitions
- * rather than the docs site: the published prop table lags the source, and it
- * both lists props that do not exist in 0.18.1 and omits behaviour we rely on.
+ * Everything below is verified against the installed 0.18.0-6917251 type
+ * definitions rather than the docs site: the published prop table lags the
+ * source, and it both lists props that do not exist and omits behaviour we rely on.
  *
  * NOTE: keep this filename distinct from the entry files in every case. A
  * `Board.jsx` / `board.jsx` pair collided on case-insensitive filesystems —
@@ -82,7 +87,7 @@ const NOTICE_MS = 8000;
 const REMOTE_BANNER_MS = 6000;
 
 /**
- * Excalidraw 0.18.1 filters the entire canvas in dark mode with
+ * Excalidraw 0.18.0-6917251 filters the entire canvas in dark mode with
  * `invert(93%) hue-rotate(180deg)`. The stored background is the *unfiltered*
  * pixel colour: white becomes the official near-black on screen. Setting the
  * stored colour to #1e1e1e instead made the visible canvas light grey.
@@ -129,6 +134,13 @@ function isPreviewQuery() {
   return new URLSearchParams(window.location.search).get("preview") === "1";
 }
 
+/** A readable sentence for a failed board read, never just "sync failed". */
+function describeLoadError(err) {
+  const raw = String(err?.message || err || "").trim();
+  if (!raw) return "读取画板失败";
+  return raw.length > 400 ? `${raw.slice(0, 400)}…` : raw;
+}
+
 export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly = false }) {
   const preview = useMemo(() => readOnly || isPreviewQuery(), [readOnly]);
   const shellRef = useRef(null);
@@ -147,7 +159,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const resolvingConflict = useRef(false);
   const [activeId, setActiveId] = useState(boardId);
   const [deletedTarget, setDeletedTarget] = useState(null);
+  const [loadError, setLoadError] = useState(null);
   const switchToRef = useRef(null);
+  const taskKickRef = useRef(null);
   /**
    * Light or dark, taken from the host.
    *
@@ -301,7 +315,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // Same reasoning as `applyRemoteScene`: this is not the user editing, and
         // it must not land in their undo stack.
         collaborators: undefined,
-        captureUpdate: "never",
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
     },
     [theme],
@@ -324,10 +338,31 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * normalized elements, and `NEVER` so the agent's work never lands in the
    * user's undo stack — otherwise one Ctrl+Z silently deletes a diagram.
    */
-  const applyRemoteScene = useCallback((scene) => {
+  const applyRemoteScene = useCallback((scene, options = {}) => {
     const editor = apiRef.current;
     if (!editor || !scene) return;
-    const restored = restoreElements(scene.elements ?? [], null, { repairBindings: true });
+    let restored = restoreElements(scene.elements ?? [], null, { repairBindings: true });
+    // Only sticky notes that are new or whose text/size changed are refitted.
+    // Passing `refreshDimensions: true` to the whole restore would re-layout
+    // every old note in a saved board whenever the scene repainted; this keeps
+    // archived geometry intact while an Agent-inserted or -edited note fits.
+    // The subset restore can drop bindings outside the cluster, so the merge
+    // copies layout fields only and keeps the full scene's bindings/frameId.
+    if (options.refreshStickyNotes) {
+      const previous = editor.getSceneElements?.() ?? [];
+      const changed = stickyNotesNeedingLayout(previous, restored);
+      if (changed.length) {
+        const candidates = syncStickyNoteResizeIntent(previous, restored, changed);
+        const cluster = stickyNoteCluster(candidates, changed);
+        if (cluster.length) {
+          const refreshed = restoreElements(cluster, null, {
+            repairBindings: true,
+            refreshDimensions: true,
+          });
+          restored = mergeRefreshedElements(restored, refreshed);
+        }
+      }
+    }
     const { elements, files } = prepareEditorImages(restored, scene.files, editor.getFiles());
     const appState = restoreAppState(scene.appState ?? {}, null);
     // updateScene re-enters through onChange; swallow exactly that echo so the
@@ -409,7 +444,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     if (!elements.length) return;
     const attempt = (retriesLeft) => {
       const editor = apiRef.current;
-      if (!editor || typeof editor.scrollToContent !== "function") return;
+      if (!editor || typeof editor.setViewport !== "function") return;
       const { width = 0, height = 0 } = editor.getAppState?.() ?? {};
       if (width <= 0 || height <= 0) {
         // The card is open but has not been laid out yet (a background tab, the
@@ -419,7 +454,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         if (retriesLeft > 0) setTimeout(() => attempt(retriesLeft - 1), 80);
         return;
       }
-      editor.scrollToContent(elements, { fitToContent: true, animate: false });
+      editor.setViewport({ target: elements, fit: "scale-down", animation: false });
     };
     // Five tries ≈ 400 ms. A preview card is the case that needs them: it has no
     // second paint to fall back on, and its API can arrive after `initialData`.
@@ -454,23 +489,18 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const renderToDataUrl = useCallback(async (elements, appState, scale = 1, files = {}) => {
     requireImageFiles(elements, files);
     let dims = { width: 0, height: 0, scale };
-    const blob = await exportToBlob({
-      elements,
-      appState: { ...(appState ?? {}), exportBackground: true },
-      files,
-      mimeType: "image/png",
-      exportPadding: 16,
-      getDimensions: (width, height) => {
-        const maxSide = Math.max(width, height) || 1;
-        const limit = 4096;
-        const applied = maxSide > limit ? limit / maxSide : scale;
-        dims = {
-          width: Math.max(1, Math.round(width * applied)),
-          height: Math.max(1, Math.round(height * applied)),
-          scale: applied,
-        };
-        return dims;
+    const config = exportSceneConfig(appState, {
+      embedScene: false,
+      padding: 16,
+      scale: (width, height) => {
+        dims = renderScale(width, height, { limit: 4096, scale });
+        return dims.scale;
       },
+    });
+    const blob = await exportScene({
+      type: "png",
+      data: { elements, appState: appState ?? {}, files },
+      config,
     });
     const dataUrl = await blobToDataUrl(blob);
     return { dataUrl, width: dims.width, height: dims.height };
@@ -573,9 +603,12 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // Read once per board that lands, and only here: these two are the only
         // moments a board becomes the one on the canvas.
         currentTitleRef.current = board.title || target;
-        applyRemoteScene(board.scene);
+        applyRemoteScene(board.scene, { refreshStickyNotes: reason !== "initial" });
         readyToEdit.current = true;
         setLoadingScene(false);
+        setLoadError(null);
+        setDeletedTarget(null);
+        if (reason === "initial") void taskKickRef.current?.({ source: "board-loaded" });
         setCount(board.scene.elements.length);
         // Frame the board only when it is *arriving*: first open, or the user
         // switched to it. A `pulse`/agent repaint falls through untouched, so the
@@ -595,7 +628,21 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         track("board:synced", { rev: board.rev, by: board.updatedBy, reason: reason || "updated" });
       } catch (err) {
         console.warn("[excalidraw] remote pull failed:", err);
-        setStatus("sync failed");
+        const message = describeLoadError(err);
+        // Initial load has no adopted board yet: keep the canvas non-editable and
+        // show the real reason (ambiguous id / malformed file / missing route)
+        // instead of leaving a blank canvas plus "sync failed". Never turn a
+        // failed read into an editable empty scene: session.boardId stays null
+        // and readyToEdit stays false until a read actually succeeds.
+        const blocking = reason === "initial" || session.current.state.boardId === null;
+        if (blocking) {
+          if (session.current.state.boardId === null && !preview) readyToEdit.current = false;
+          setLoadError({ boardId: target, message });
+        } else if (!preview) {
+          setNotice({ label: "同步", value: "读取失败", delta: message.slice(0, 90), tone: "danger" });
+        }
+        setStatus(`sync failed: ${message.slice(0, 80)}`);
+        if (!preview) track("board:load-failed", { boardId: target, reason: reason || "updated", error: message.slice(0, 200) });
       }
     },
     [applyRemoteScene, fitSceneToContent, offerRecovery, detachDeletedBoard, preview],
@@ -642,23 +689,24 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
 
   /**
    * Export. This has to run here, in the page, and nowhere else: both export paths
-   * need the browser. `exportToBlob` rasterises through a real `<canvas>`, which
-   * does not exist in the app process, and `exportToSvg` builds a DOM node. The
+   * need the browser. `exportScene({ type: "png" })` rasterises through a real
+   * `<canvas>`, which does not exist in the app process, and `type: "svg"`
+   * builds a DOM node. The
    * file is handed to the backend as a data URL and written under the app's
    * dataDir, so the user gets a path they can open rather than a download prompt
    * inside an iframe that may block it.
    *
-   * The two formats take genuinely different paths:
+   * The two formats take genuinely different paths through `exportScene`:
    *
-   *   - PNG goes through `exportToBlob`, which always rasterises.
-   *   - SVG goes through `exportToSvg`, which resolves to a detached SVG *element*,
-   *     wrapped into a Blob via `outerHTML` — the same thing Excalidraw's own
-   *     export dialog does with it.
+   *   - PNG goes through `type: "png"`, which rasterises — and tiles large
+   *     drawings internally.
+   *   - SVG goes through `type: "svg"`, which resolves to a detached SVG
+   *     *element*, wrapped into a Blob via its markup.
    *
-   * Asking `exportToBlob` for `image/svg+xml` does not fail; it hands back a PNG.
-   * That shipped once: a `.svg` file whose bytes were byte-identical to the `.png`.
-   * So the produced blob is now checked against the format before anything is
-   * written.
+   * Asking the old blob helper for `image/svg+xml` did not fail; it handed back
+   * a PNG. That shipped once: a `.svg` file whose bytes were byte-identical to
+   * the `.png`. So the produced blob is still checked against the format before
+   * anything is written.
    */
   const handleExport = useCallback(
     async (format) => {
@@ -675,26 +723,23 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           return;
         }
 
-        // `exportAppState` adds `exportEmbedScene`, which is what makes the file
-        // re-openable as elements instead of as a picture. Verified by inspecting
-        // the bytes of an earlier export: without it, the PNG carried only
-        // IHDR/IDAT/IEND and the SVG carried only the always-present
-        // `svg-source:excalidraw` marker.
-        const state = exportAppState(appState);
+        // `embedScene` is what makes the file re-openable as elements instead of
+        // as a picture. Verified by inspecting the bytes of an earlier export:
+        // without it, the PNG carried only IHDR/IDAT/IEND and the SVG carried
+        // only the always-present `svg-source:excalidraw` marker.
+        const config = exportSceneConfig(appState, { embedScene: true, padding: 16, scale: 1 });
         const files = sceneFiles(live, editor.getFiles());
         requireImageFiles(live, files);
+        const data = { elements: live, appState: appState ?? {}, files };
 
+        // Both formats go through the one public `exportScene` entry point.
+        // `type: "png"` also renders in tiles when a drawing exceeds the
+        // single-canvas edge limit, while keeping the embedded scene and the
+        // requested background/size. SVG returns a detached element.
         const blob =
           format === "svg"
-            ? await svgBlob(live, state, files)
-            : await exportToBlob({
-                elements: live,
-                appState: state,
-                // Required by `ExportOpts` even when there are no image elements.
-                files,
-                mimeType: "image/png",
-                exportPadding: 16,
-              });
+            ? await svgBlob(data, config)
+            : await exportScene({ type: "png", data, config });
 
         // Refuse to write a mislabelled file. A silent mismatch is how a PNG ended
         // up named `.svg` once, and a wrong file is worse than a failed export.
@@ -867,7 +912,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       const board = await loadBoard(loadedBoardId.current);
       if (!board || resolvingConflict.current || !canTakeRemote(session.current.state, lease, draft)) return;
       session.current.adopt(board);
-      applyRemoteScene(board.scene);
+      applyRemoteScene(board.scene, { refreshStickyNotes: true });
       setConflictDraft(null);
       setSaveState("saved");
       void draftStore.current.remove(board.id, draftOwner.current).catch(() => {});
@@ -1028,6 +1073,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         setConflictDraft(null);
         setRecoverableDraft(null);
         setSaveState("saved");
+        setLoadError(null);
         // Claim the canvas only now that there is a scene to put on it.
         loadedBoardId.current = next;
         currentTitleRef.current = board.title || next;
@@ -1039,16 +1085,29 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         fitSceneToContent(board.scene.elements);
         setStatus(`r${board.rev} switched`);
         track("board:switched", { boardId: next, rev: board.rev });
+        // Update the claim heldBoardId right away so the backend can prefer this
+        // main canvas for the new board.
+        void taskKickRef.current?.({ source: "board-switch" });
         void offerRecovery(next);
         return true;
       } catch (err) {
         if (token !== loadToken.current) return;
-        setStatus("switch failed");
+        const message = describeLoadError(err);
+        setLoadError({ boardId: next, message });
+        setStatus(`switch failed: ${message.slice(0, 80)}`);
+        if (!preview) setNotice({ label: "读取画板", value: "失败", delta: message.slice(0, 90), tone: "danger" });
+        if (!preview) track("board:load-failed", { boardId: next, error: message.slice(0, 200) });
         console.warn("[excalidraw] switch failed:", err);
       } finally {
         if (token === loadToken.current) {
-          readyToEdit.current = true;
-          setLoadingScene(false);
+          // Only a board this session actually adopted may be editable. A failed
+          // load must not flip readyToEdit on: that was how an empty scene could
+          // look saveable, and it also lost the "still loading" guard after a
+          // failed switch before any board had been adopted.
+          const hasAdoptedBoard = session.current.state.boardId !== null
+            && loadedBoardId.current === session.current.state.boardId;
+          readyToEdit.current = hasAdoptedBoard;
+          setLoadingScene(Boolean(loadedBoardId.current) && !hasAdoptedBoard);
         }
       }
     },
@@ -1066,8 +1125,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * at all. The next thing a user does after "new board" is draw, and without
    * this the first stroke has to be preceded by a click on empty canvas.
    *
-   * There is no API for it: `ExcalidrawImperativeAPI` in 0.18.1 exposes
-   * `updateScene` / `setActiveTool` / `scrollToContent` and no `focus`, while the
+   * There is no API for it: `ExcalidrawImperativeAPI` in 0.18.0-6917251 exposes
+   * `updateScene` / `setActiveTool` / `setViewport` and no `focus`, while the
    * App class has `focusContainer()` but does not publish it. The container is
    * the element that method focuses — `.excalidraw.excalidraw-container` with
    * `tabIndex: 0`, verified in the shipped bundle, not inferred from a class
@@ -1089,6 +1148,23 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   );
 
   switchToRef.current = switchTo;
+
+  /** Retry the last failed board read without discarding the current selection. */
+  const retryLoad = useCallback(async () => {
+    const target = loadError?.boardId || loadedBoardId.current || activeId;
+    if (!target) return;
+    setLoadError(null);
+    if (preview) {
+      await pullRemote("initial", { force: true });
+      return;
+    }
+    if (session.current.state.boardId === target) {
+      setStatus("retrying");
+      await pullRemote("retry", { force: true });
+      return;
+    }
+    await applyBoard(target);
+  }, [loadError, loadedBoardId, activeId, preview, pullRemote, applyBoard]);
 
   useEffect(() => {
     connectHost();
@@ -1288,71 +1364,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   }, [preview, handleCommand]);
 
   /**
-   * Mermaid conversions requested by the agent.
-   *
-   * The tool cannot convert: Mermaid lays out a graph by measuring text in a real
-   * document, so it leaves a request and this page answers it (see lib/mermaid.js).
-   *
-   * Deliberately not folded into `handleCommand`. That channel is the panel's, and
-   * its `sinceAt = Date.now()` guard exists to drop commands issued before the card
-   * mounted — the opposite of what a pending request needs, since by far the common
-   * case is a request that is already waiting when the page loads.
-   *
-   * The probe gets its own key. `probePreview` defaults to `ui:previewProbe`, which
-   * holds the hand-tool measurement; writing here without a separate key would
-   * silently clobber it — the same collision this code already suffered once when
-   * the hand-tool and chrome probes shared a key.
-   */
-  useEffect(() => {
-    if (preview) return;
-    return installMermaidBridge({
-      enabled: true,
-      storage: hostStorage(hana),
-      converters: { parse: parseMermaidToExcalidraw, toElements: convertToExcalidrawElements },
-      load: loadBoard,
-      save: saveBoardScene,
-      // Land any edits still inside the debounce window before the conversion
-      // commits, so the user does not get a conflict banner for work they had
-      // already finished.
-      beforeConvert: async () => {
-        const result = await flush();
-        if (!result.ok || session.current.dirty()) throw new Error("本地修改尚未保存，请先处理保存或冲突");
-      },
-      onCommitted: async (outcome) => {
-        // Paint what was just written instead of waiting for a broadcast this page
-        // itself caused.
-        //
-        // Content comparison replaces the old timed input suppression.
-        // Content changes remain saveable immediately after repaint.
-
-        // A diagram usually lands in a *new* board now, which is not the one on the
-        // canvas. Pulling would repaint the board the user is already looking at, so
-        // the drawing they asked for would appear to have gone nowhere. Switching
-        // also records the choice, so reopening the card returns to it.
-        if (outcome.boardId && outcome.boardId !== loadedBoardId.current) {
-          await switchTo(outcome.boardId);
-        } else {
-          await pullRemote("mermaid", { force: true });
-        }
-        // The same object shape every other notice uses. A bare string here
-        // renders as a panel row with nothing in it: the sidebar reads
-        // `notice.label` / `notice.value`, and a string has neither.
-        setNotice({
-          label: "Mermaid",
-          value: `已画入 ${outcome.count} 个图元`,
-          delta: "已生成",
-          tone: "success",
-        });
-      },
-      track,
-      probe: (payload) => probePreview(payload, "ui:mermaidProbe"),
-    });
-  }, [preview, flush, pullRemote, switchTo]);
-
-  // `loadBoard` and `saveBoardScene` are stable module-level functions, so the
-  // effect above does not need them as dependencies.
-
-  /**
    * Answer "what does this board look like?" from the canvas on screen.
    *
    * Used when the requested board *is* the one loaded here, which is the only case
@@ -1373,34 +1384,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   );
 
   /**
-   * Answer the same question from the saved file, for any board.
-   *
-   * This is what makes an in-chat preview card a full renderer. `exportToBlob` renders
-   * whatever elements it is handed into its own offscreen canvas, so a preview does not
-   * need to be showing the requested board — it only needs to fetch it. That closes the
-   * gap the board page leaves: the agent can `board_share` a card and then render, with
-   * nobody switching anything by hand.
-   *
-   * It is honest about being a different source: the result carries `source: "disk"`, so
-   * a picture taken from the file is never passed off as the live canvas.
-   */
-  const resolveStoredScene = useCallback(async (want) => {
-    const id = want || loadedBoardId.current;
-    if (!id) return { ok: false, reason: "missing", error: "没有指定要渲染哪一块画板。" };
-    const board = await loadBoard(id);
-    if (!board) return { ok: false, reason: "missing", error: `画板「${id}」不存在。` };
-    const scene = board.scene ?? {};
-    return {
-      ok: true,
-      boardId: id,
-      elements: scene.elements ?? [],
-      appState: scene.appState ?? {},
-      files: scene.files ?? {},
-      source: "disk",
-    };
-  }, []);
-
-  /**
    * A preview rasterizes elements it fetched, not a canvas it painted, so "the repaint
    * has settled" means nothing here. Fonts do: the text is rendered by the export, and
    * a font still loading would be drawn in a fallback face.
@@ -1414,32 +1397,109 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   }, []);
 
   /**
-   * Render requests from the agent — "let me look at what I drew".
+   * Wait (bounded) for a render task to be safe on this page.
    *
-   * Same handshake shape as Mermaid, for the same reason: rasterizing needs a live
-   * document, and the backend has none (`lib/render.js`). An in-chat preview answers
-   * it too, reading the board from disk; two open pages arbitrate by claim
-   * (`src/renderBridge.js`).
+   * A cold main page showing this task's board waits a few seconds for the API
+   * and the adopt to finish so the render uses the live canvas. A page showing
+   * another board does not wait for it and never paints it: that render comes
+   * from disk. Timeout on the same board is an explicit readable error.
    */
-  useEffect(() => {
-    return installRenderBridge({
-      enabled: true,
-      storage: hostStorage(hana),
-      heldBoardId: () => loadedBoardId.current,
-      resolveScene: preview ? resolveStoredScene : resolveLiveScene,
-      exportPng: renderToDataUrl,
-      deliver: ({ boardId, format, dataUrl }) => uploadExport(boardId, { format, dataUrl }),
-      waitUntilReady: preview ? waitForExportFonts : waitUntilRenderable,
-      track,
-    });
-  }, [
-    preview,
-    resolveLiveScene,
-    resolveStoredScene,
-    renderToDataUrl,
+  const waitUntilTaskReady = useCallback(async (task) => {
+    const taskBoardId = typeof task?.boardId === "string" && task.boardId ? task.boardId : null;
+    if (taskBoardId) {
+      await waitForTaskBoardReady({
+        taskBoardId,
+        getHeldBoardId: () => loadedBoardId.current,
+        isApiReady: () => Boolean(apiRef.current),
+        isEditable: () => readyToEdit.current,
+        timeoutMs: 6000,
+        pollMs: 50,
+      });
+    } else {
+      await waitUntilRenderable();
+    }
+    await waitForExportFonts();
+  }, [waitUntilRenderable, waitForExportFonts]);
+
+  /**
+   * Task executor for the main board page (1.4.1).
+   *
+   * The old public storage-slot listeners are retired at runtime: one executor
+   * claims from the backend queue (`POST /tasks/claim`), runs render/Mermaid via
+   * the existing pure runners, and reports through `/tasks/finish`. A preview
+   * page owns its own executor (installed by `preview.jsx` before board choice),
+   * so this one is only for the editable board.
+   *
+   * Callbacks are read through `taskRuntimeRef` so the effect installs exactly
+   * once per mount; re-installing on every render would create duplicate claim
+   * loops. Nothing here switches the active board, even for a task naming a
+   * different board: render reads it from disk, Mermaid converts from disk and
+   * lets the backend CAS/refresh it.
+   */
+  const taskRuntimeRef = useRef(null);
+  taskRuntimeRef.current = {
+    resolveScene: resolveLiveScene,
+    exportPng: renderToDataUrl,
     waitUntilRenderable,
-    waitForExportFonts,
-  ]);
+    waitUntilTaskReady,
+    waitForFonts: waitForExportFonts,
+    refreshSameBoard: () => pullRemote("task", { force: true }),
+  };
+
+  useEffect(() => {
+    if (preview) return;
+    let disposed = false;
+    let disposeExecutor = null;
+    void waitForCardInstanceId(hana.surface, 1500).then((instanceId) => {
+      if (disposed) return;
+      disposeExecutor = installTaskExecutor({
+        role: "main",
+        apiFetch: (path, init) => hana.api.fetch(path, init),
+        getCardInstanceId: () => cardInstanceIdFromContext(hana.surface?.getContext?.()) || instanceId,
+        getHeldBoardId: () => loadedBoardId.current,
+        subscribeWake: (cb) => subscribeTaskWake(hana, cb),
+        resolveScene: (want) => taskRuntimeRef.current.resolveScene(want),
+        exportPng: (elements, appState, scale, files) =>
+          taskRuntimeRef.current.exportPng(elements, appState, scale, files),
+        deliver: ({ boardId, format, dataUrl }) => uploadExport(boardId, { format, dataUrl }),
+        waitUntilReady: (task) => taskRuntimeRef.current.waitUntilTaskReady(task),
+        converters: { parse: parseMermaidToExcalidraw, toElements: convertToExcalidrawElements },
+        loadBoard,
+        // Protect unsaved strokes on the board currently on this canvas: a
+        // Mermaid conversion is applied by the backend at the task's baseRev,
+        // so a dirty same board must refuse rather than race the user's draft.
+        guardMermaid: async (task) => {
+          if (task?.boardId && task.boardId === loadedBoardId.current
+              && (session.current.dirty() || session.current.state.saving)) {
+            return {
+              ok: false,
+              reason: "unsaved-edits",
+              error: "画布有未保存的修改，请先保存，再重新发起或回读",
+            };
+          }
+          return { ok: true };
+        },
+        onFinished: ({ task, response }) => {
+          // Backend does the CAS and signals refresh; for a same-board Mermaid
+          // task we also pull once here, still without switching boards.
+          if (response?.ok && task?.type === "mermaid" && task.boardId === loadedBoardId.current
+              && !session.current.dirty() && !session.current.state.saving) {
+            void taskRuntimeRef.current.refreshSameBoard();
+          }
+        },
+        track,
+        log: console,
+      });
+      taskKickRef.current = disposeExecutor.kick;
+    }).catch((err) => {
+      console.warn("[excalidraw] task executor could not start:", err);
+    });
+    return () => {
+      disposed = true;
+      if (taskKickRef.current === disposeExecutor?.kick) taskKickRef.current = null;
+      disposeExecutor?.();
+    };
+  }, [preview]);
 
   /**
    * The remote-update banner takes itself back.
@@ -1575,17 +1635,17 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   /**
    * Fit the drawing to the card.
    *
-   * `scrollToContent` is Excalidraw's own fit routine, so it accounts for element
-   * bounds properly; hand-rolling the arithmetic here would be a worse copy of it.
-   * An empty scene has nothing to fit, so the call is skipped — the alternative is
-   * Excalidraw zooming to a degenerate box.
+   * `setViewport` is Excalidraw's own navigation routine, so it accounts for
+   * element bounds properly; hand-rolling the arithmetic here would be a worse
+   * copy of it. An empty scene has nothing to fit, so the call is skipped — the
+   * alternative is Excalidraw zooming to a degenerate box.
    */
   const zoomFit = useCallback(() => {
     const editor = apiRef.current;
-    if (!editor) return;
+    if (!editor || typeof editor.setViewport !== "function") return;
     const elements = (editor.getSceneElements?.() ?? []).filter((e) => !e.isDeleted);
     if (!elements.length) return;
-    editor.scrollToContent(elements, { fitToContent: true, animate: true });
+    editor.setViewport({ target: elements, fit: "scale-down", animation: true });
   }, []);
 
   // `data-preview` lets CSS strip Excalidraw's editor chrome in the read-only
@@ -1601,7 +1661,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     >
       <Excalidraw
         theme={theme}
-        excalidrawAPI={onApi}
+        onExcalidrawAPI={onApi}
         onChange={onChange}
         initialData={initialData}
         /* the card page has no outbound network, and embeddable/iframe elements
@@ -1617,6 +1677,10 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
            and a card that looks editable but silently discards input is worse
            than one that is visibly read-only. */
         viewModeEnabled={preview || loadingScene || !activeId}
+        /* The preview hides the editor's default UI outright: its toolbar,
+           menus, footer and sidebars are editing affordances a read-only card
+           should not offer. The canvas still renders and stays navigable. */
+        ui={preview ? false : undefined}
         zenModeEnabled={false}
         /* Keeps the zoom readout honest: pinch/scroll zooming by the user arrives
            by the same route as our own button presses. */
@@ -1627,6 +1691,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
             saveAsImage: false,
             loadScene: false,
             saveToActiveFile: false,
+            toggleTheme: false,
           },
         }}
       />
@@ -1634,6 +1699,19 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         <div role="status" style={{ position: "absolute", inset: 0, display: "grid", placeContent: "center", textAlign: "center", background: "var(--color-background, #fff)", zIndex: 5 }}>
           <p>原画板已删除</p>
           <small>这张预览保留原来的画板选择。</small>
+        </div>
+      )}
+      {preview && loadError && !deletedTarget && (
+        <div role="alert" style={{ position: "absolute", inset: 0, display: "grid", placeContent: "center", justifyItems: "center", gap: 10, padding: 24, textAlign: "center", background: "var(--color-background, #fff)", zIndex: 6 }}>
+          <p>画板读取失败</p>
+          <small>{loadError.message}</small>
+          <button type="button" onClick={() => void retryLoad()}>重试</button>
+        </div>
+      )}
+      {!preview && loadError && (
+        <div role="alert" style={{ position: "absolute", top: 0, left: 0, right: 0, zIndex: 6, display: "flex", gap: 10, alignItems: "center", justifyContent: "center", padding: "8px 12px", background: "var(--bg-card, #fff)", color: "var(--text, #1e293b)", borderBottom: "1px solid var(--border, #e2e8f0)", font: "500 12px/1.5 var(--font-ui, system-ui, sans-serif)" }}>
+          <span>读取画板失败：{loadError.message}</span>
+          <button type="button" onClick={() => void retryLoad()}>重试</button>
         </div>
       )}
       {!preview && !activeId && !loadingScene && (
@@ -1768,11 +1846,11 @@ function basename(filePath) {
  */
 function measureChrome() {
   const selectors = [
-    ".App-menu_top",
-    ".shapes-section",
+    ".exc-regions",
     ".App-toolbar-container",
-    ".mobile-misc-tools-container",
-    ".layer-ui__wrapper__top-right",
+    ".App-bottom-bar",
+    ".exc-region-top-left-content",
+    ".exc-region-top-right-content",
     ".sidebar-trigger",
   ];
   const out = {};
@@ -1805,24 +1883,20 @@ function blobToDataUrl(blob) {
 /**
  * Real vector SVG.
  *
- * `exportToSvg` resolves to a detached SVG element, not a Blob, so it is wrapped
- * via `outerHTML` — exactly how Excalidraw's own export dialog turns it into a
- * downloadable file. `exportToBlob` cannot do this job: it renders through a
- * canvas and will cheerfully return a PNG when asked for `image/svg+xml`.
+ * `exportScene({ type: "svg" })` resolves to a detached SVG element, not a
+ * Blob. Its markup is HTML-serialised, where `outerHTML` writes a non-breaking
+ * space as `&nbsp;` — an entity XML does not define, so it fails to parse as a
+ * standalone `.svg`. The package's own `serializeSvg` fixes exactly that
+ * replacement; it is not re-exported from the package root, so the same
+ * one-entity fix is applied here.
  */
-async function svgBlob(elements, appState, files) {
-  const svg = await exportToSvg({
-    elements,
-    appState,
-    // Required by `ExportOpts` even when there are no image elements.
-    files,
-    exportPadding: 16,
-  });
+async function svgBlob(data, config) {
+  const svg = await exportScene({ type: "svg", data, config });
   const markup = svg?.outerHTML;
   if (typeof markup !== "string" || !markup.includes("<svg")) {
-    throw new Error("exportToSvg did not return an SVG element");
+    throw new Error("exportScene did not return an SVG element");
   }
-  return new Blob([markup], { type: "image/svg+xml" });
+  return new Blob([markup.replace(/&nbsp;/g, "&#160;")], { type: "image/svg+xml" });
 }
 
 /**

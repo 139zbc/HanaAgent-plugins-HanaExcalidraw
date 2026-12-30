@@ -15,11 +15,53 @@ export const DEFAULT_BOARD_ID = "main";
 
 const EMPTY_SCENE = { appState: { viewBackgroundColor: "#ffffff" }, elements: [] };
 
+/**
+ * Turn a backend error response into something a person can read.
+ *
+ * The routes answer `{ error }` with the real reason (for example an ambiguous
+ * board id naming both files, or 画板文件格式无效). Showing only `sync failed`
+ * hid that. A raw JSON.parse message is prefixed so it is still recognisable
+ * as a board-format problem rather than an opaque HTTP error.
+ *
+ * Pure and exported so the wording can be tested without a host.
+ */
+export function readableBoardError({ status = 0, detail = "" } = {}) {
+  const text = typeof detail === "string" ? detail.trim() : "";
+  let message = "";
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const raw = parsed.error ?? parsed.message ?? parsed.reason;
+        if (typeof raw === "string") message = raw.trim();
+      }
+    } catch {
+      message = text;
+    }
+  }
+  if (!message) {
+    if (status === 409) message = "保存冲突：画板已在别处被修改";
+    else if (status === 404) message = "画板不存在或已被删除";
+    else if (status) message = `请求失败（HTTP ${status}）`;
+    else message = "无法连接应用后端";
+  }
+  if (status >= 500
+      && /JSON|Unexpected token|Expected property|Expected ','|position \d+|Unexpected end/i.test(message)
+      && !/画板文件/.test(message)) {
+    message = `画板文件格式无效：${message}`;
+  }
+  return message.length > 400 ? `${message.slice(0, 400)}…` : message;
+}
+
 async function request(path, init) {
   const res = await hana.api.fetch(path, init);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(`${init?.method || "GET"} ${path} -> ${res.status} ${detail.slice(0, 200)}`);
+    const error = new Error(readableBoardError({ status: res.status, detail }));
+    error.status = res.status;
+    error.path = path;
+    error.detail = detail.slice(0, 500);
+    throw error;
   }
   return res.json();
 }
@@ -71,13 +113,18 @@ export async function loadBoardIfChanged(boardId, knownRev) {
 }
 
 /** Load a board for `initialData`. Must never reject: Excalidraw would sit on its loading state forever. */
-export async function loadBoardScene(boardId = DEFAULT_BOARD_ID) {
+export async function loadBoardScene(boardId = DEFAULT_BOARD_ID, { onError } = {}) {
   try {
     const board = await loadBoard(boardId);
     return board?.scene ?? { ...EMPTY_SCENE };
   } catch (err) {
     console.warn("[excalidraw] board load failed, starting empty:", err?.message || err);
     window.__boardDiag?.errors?.push("load: " + (err?.message || err));
+    try {
+      onError?.(err);
+    } catch {
+      /* an error reporter must not take the page down */
+    }
     return { ...EMPTY_SCENE };
   }
 }

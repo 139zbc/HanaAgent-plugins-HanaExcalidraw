@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
     <title>白板 · 独立窗口</title>
     <script>
-      window.EXCALIDRAW_ASSET_PATH = new URL("./assets/fonts/", document.baseURI).href;
+      // Font urls are `./fonts/<Family>/<file>.woff2` relative to dist/prod, copied to
+      // ui/assets/fonts: base must be ui/assets/, or they resolve to fonts/fonts/.
+      window.EXCALIDRAW_ASSET_PATH = new URL("./assets/", document.baseURI).href;
     </script>
     <style>
       html, body { height: 100%; margin: 0; }

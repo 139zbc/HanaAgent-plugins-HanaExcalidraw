@@ -1,5 +1,11 @@
 import { unwrapStored } from "./storageValue.js";
 import { RESULT_KEY, REQUEST_KEY, DEFAULT_TIMEOUT_MS } from "../lib/mermaid.js";
+import { runMermaidConversion as runMermaidConversionImpl } from "./mermaidTask.js";
+
+/** Kept as the legacy module's named export for existing tests/callers. */
+export async function runMermaidConversion(options) {
+  return runMermaidConversionImpl(options);
+}
 
 /**
  * The page half of the Mermaid handshake.
@@ -31,91 +37,8 @@ import { RESULT_KEY, REQUEST_KEY, DEFAULT_TIMEOUT_MS } from "../lib/mermaid.js";
  * question that caused it.
  */
 
-/** How far below existing content an appended diagram starts. */
-const APPEND_GAP = 80;
-
 /** Keeps a single request from re-running when the page remounts. */
 const HANDLED_KEY = "ui:mermaidHandled";
-
-/** Bounds of the live elements, or null when there are none. */
-function sceneBounds(elements) {
-  const live = elements.filter((e) => !e.isDeleted);
-  if (!live.length) return null;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const el of live) {
-    minX = Math.min(minX, el.x);
-    minY = Math.min(minY, el.y);
-    maxY = Math.max(maxY, el.y + (el.height ?? 0));
-  }
-  return { minX, minY, maxY };
-}
-
-/**
- * Move every element by the same offset.
- *
- * Uniform translation is why this is done *after* conversion rather than on the
- * skeletons: bindings are by id and relative geometry is unchanged, so bound labels
- * and arrow endpoints stay correct without recomputing any of them.
- */
-function translate(elements, dx, dy) {
-  if (!dx && !dy) return elements;
-  return elements.map((el) => ({ ...el, x: el.x + dx, y: el.y + dy }));
-}
-
-/**
- * Convert a request into elements and commit them.
- *
- * `load` and `save` are injected rather than imported. Importing the board client
- * would drag `@hana/plugin-sdk` in behind it, which cannot load outside a browser —
- * and then none of the merge or commit logic below could be tested at all. The
- * browser-only parts (the Mermaid parse and the Excalidraw conversion) are injected
- * for the same reason; what is left is ordinary arithmetic and one CAS call.
- */
-export async function runMermaidConversion({ boardId, mermaid, mode = "append", converters, load, save }) {
-  if (typeof load !== "function" || typeof save !== "function") {
-    throw new Error("runMermaidConversion needs `load` and `save`");
-  }
-  const { parse, toElements } = converters;
-  const { elements: skeletons } = await parse(mermaid);
-  if (!Array.isArray(skeletons) || !skeletons.length) {
-    return { ok: false, reason: "empty-diagram", error: "Mermaid 没有产出任何图元" };
-  }
-
-  const produced = toElements(skeletons);
-  if (!Array.isArray(produced) || !produced.length) {
-    return { ok: false, reason: "empty-diagram", error: "转换后没有图元" };
-  }
-
-  const board = await load(boardId);
-  if (!board) return { ok: false, reason: "no-board", error: `场景 ${boardId} 不存在` };
-
-  const existing = board.scene?.elements ?? [];
-  let elements;
-  if (mode === "replace") {
-    elements = produced;
-  } else {
-    const bounds = sceneBounds(existing);
-    // Aim to start just below whatever is already there. Without existing content
-    // the diagram keeps Mermaid's own origin, so a first draw lands where it was
-    // laid out.
-    // Both derived from the live bounds. The `- 0` these used to carry was an
-    // edit remnant from when the offsets were computed against something else;
-    // the values are simply the bounds.
-    const dx = bounds ? bounds.minX : 0;
-    const dy = bounds ? bounds.maxY + APPEND_GAP : 0;
-    elements = [...existing, ...translate(produced, dx, dy)];
-  }
-
-  const saved = await save(
-    { elements, appState: board.scene?.appState ?? {} },
-    boardId,
-    "agent",
-    board.rev,
-  );
-  return { ok: true, boardId, count: produced.length, rev: saved?.rev ?? null, total: elements.length };
-}
 
 /**
  * Adapt the host's storage to plain values.

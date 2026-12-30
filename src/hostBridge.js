@@ -72,18 +72,27 @@ function rectOf(el, pad = PAD) {
  * Report only the rectangles that actually hold controls. Declaring the whole
  * top strip would leave the host titlebar with nowhere to drag the card, which
  * is exactly what the host contract warns against.
+ *
+ * Control clusters in 0.18.0-6917251's region-based UI.
+ *
+ * The old `layer-ui__wrapper__*` / `excalidraw-toolbar` nodes were removed in
+ * this version. The same affordances now live in `exc-region-*` clusters:
+ * top-left content (main menu + host slot), the centred toolbar container,
+ * top-right content (sidebar trigger / pen), the phone bottom bar, and the
+ * bottom-right zoom/help cluster.
  */
+export const INTERACTIVE_REGION_SELECTORS = Object.freeze([
+  ".exc-region-top-left-content", // main menu + host top-left slot
+  ".App-toolbar-container", // centred tool palette
+  ".exc-region-top-right-content", // sidebar trigger / canvas top-right controls
+  ".App-bottom-bar", // phone layout moves the palette to the bottom
+  ".exc-region-bottom-right", // zoom / help cluster
+]);
+
 export function collectInteractiveRegions() {
-  const selectors = [
-    ".layer-ui__wrapper__top-left", // library + element buttons
-    ".excalidraw-toolbar", // centred tool palette
-    ".layer-ui__wrapper__top-right", // canvas menu
-    ".excalidraw-mobile-toolbar", // narrow layout moves the palette to the bottom
-    ".layer-ui__wrapper__bottom-right", // zoom / help cluster
-  ];
   const out = [];
   const seen = new Set();
-  for (const sel of selectors) {
+  for (const sel of INTERACTIVE_REGION_SELECTORS) {
     const el = document.querySelector(sel);
     const rect = rectOf(el);
     if (!rect) continue;

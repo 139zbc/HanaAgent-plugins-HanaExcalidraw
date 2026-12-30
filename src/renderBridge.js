@@ -7,12 +7,12 @@ import {
 /**
  * The page half of the render handshake.
  *
- * The agent cannot rasterize its own drawing: `exportToBlob` needs a `<canvas>`, and
+ * The agent cannot rasterize its own drawing: `exportScene({ type: "png" })` needs a `<canvas>`, and
  * the Excalidraw bundle cannot even be imported outside a browser (see lib/render.js).
  * So "look at your work" is a request some open page answers.
  *
  * **Any page with the bundle loaded can answer, for any board.** That is the key
- * fact this module is built on, and it is easy to miss: `exportToBlob` takes
+ * fact this module is built on, and it is easy to miss: `exportScene` takes
  * `elements` as an argument and renders them into its own offscreen canvas. It does
  * not read the canvas on screen, so the page's own contents are irrelevant to what it
  * can produce. The page only needs the board's elements and somewhere to put a PNG.

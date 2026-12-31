@@ -78,7 +78,6 @@ export function installMermaidBridge({
   onCommitted,
   beforeConvert,
   track,
-  probe,
   log = console,
 }) {
   if (!enabled) return () => {};
@@ -166,13 +165,11 @@ export function installMermaidBridge({
         count: outcome.count,
         rev: outcome.rev,
       });
-      probe?.({ outcome: "mermaid-converted", ...outcome, boardId: request.boardId });
       // The page's own canvas still shows the old scene; let the caller repaint
       // from the new revision rather than waiting for a broadcast.
       onCommitted?.(outcome);
     } else {
       track?.("board:mermaid-error", { reason: outcome.reason, error: outcome.error });
-      probe?.({ outcome: "mermaid-failed", ...outcome, boardId: request.boardId });
     }
   };
 

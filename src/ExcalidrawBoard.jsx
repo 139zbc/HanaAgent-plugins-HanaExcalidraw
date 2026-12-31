@@ -46,10 +46,11 @@ import { sceneFiles, requireImageFiles, prepareEditorImages, COMPLETE_RESOURCES 
 import { cardInstanceIdFromContext, waitForCardInstanceId } from "./previewChoice.js";
 import { installTaskExecutor, subscribeTaskWake, waitForTaskBoardReady } from "./taskBridge.js";
 import { MAX_ZOOM, MIN_ZOOM, steppedZoom, zoomPatch, zoomPercent } from "./zoom.js";
-import { resolveAppearance, syncHostThemeAttribute } from "./hostTheme.js";
+import { followHostTheme, resolveAppearance, syncHostThemeAttribute } from "./hostTheme.js";
 import { hana } from "@hana/plugin-sdk";
 import { createBoardSession, canTakeRemote } from "./boardSession.js";
 import { createDraftStore } from "./draftStore.js";
+import { classifySaveFailure } from "./saveFailure.js";
 
 /**
  * The whiteboard surface.
@@ -147,12 +148,12 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const [api, setApi] = useState(null);
   const [count, setCount] = useState(0);
   const [host, setHost] = useState(false);
-  const [status, setStatus] = useState("loading");
   const [loadingScene, setLoadingScene] = useState(true);
   const [remoteRev, setRemoteRev] = useState(null);
   const [conflictDraft, setConflictDraft] = useState(null);
   const [recoverableDraft, setRecoverableDraft] = useState(null);
   const [saveState, setSaveState] = useState("saved");
+  const [saveFailure, setSaveFailure] = useState(null);
   const draftStore = useRef(null);
   if (!draftStore.current) draftStore.current = createDraftStore();
   const draftOwner = useRef(crypto.randomUUID());
@@ -180,10 +181,16 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * One line of user-facing outcome, shown at the top of the panel.
    *
    * This exists because the debug line it replaces was the only feedback an
-   * action had: `setStatus` strings ("saved r191", "export failed", "file op
+   * action had: the status strings it carried ("saved r191", "export failed", "file op
    * failed") were technical diagnostics, and the only surface painting them was
    * a step-0 probe over the canvas. Four carefully separated export outcomes
    * (开发记录 R41) went there and reached nobody.
+   *
+   * That status state is gone as of 1.4.3 (WB-106): nothing ever read it — not
+   * JSX, not a dependency array, not props, not storage — so its 21 writers only
+   * re-rendered the whole component while the failures they described stayed
+   * silent. Every outcome it used to carry that a user can act on now arrives
+   * here instead.
    */
   const [notice, setNotice] = useState(null);
 
@@ -322,7 +329,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   );
 
   useEffect(() => {
-    if (preview) return;
     reconcileTheme();
     // `api` is a dep and not an afterthought: Excalidraw hands over its API
     // during an async initialize, so on the first render `apiRef.current` is
@@ -330,7 +336,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     // the first paint in the wrong theme until the user toggled the app's theme
     // twice — the subscribe fires immediately on mount and the set is a no-op
     // the second time, so nothing ever re-ran it.
-  }, [api, preview, reconcileTheme]);
+  }, [api, reconcileTheme]);
 
   /**
    * Paint a scene that somebody else wrote. Two things make this safe:
@@ -550,6 +556,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     setLoadingScene(false);
     setConflictDraft(null);
     setRecoverableDraft(null);
+    setSaveFailure(null);
     setSaveState("saved");
     setCount(0);
     applyRemoteScene({ elements: [], appState: { viewBackgroundColor: "#ffffff" }, files: {} });
@@ -562,7 +569,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     void loadBoardSummary().then((boards) => {
       const next = boards.find((b) => b.id === neighbour) ?? boards[0];
       if (token === loadToken.current && !loadedBoardId.current && next) void switchToRef.current?.(next.id);
-    }).catch(() => setStatus("list failed"));
+    }).catch(() => setNotice({ label: "画板列表", value: "读取失败", delta: "删除后没能取得其他画板", tone: "danger" }));
     track("board:deleted-elsewhere", { boardId: id });
   }, [preview, applyRemoteScene]);
 
@@ -596,7 +603,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         if (decision === "conflict") {
           clearTimeout(saveTimer.current);
           setConflictDraft(session.current.state.draft);
-          setStatus("conflict");
           return;
         }
         session.current.adopt(board);
@@ -624,7 +630,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // it can be compared against the other boards instead of being read once
         // and forgotten.
         if (reason !== "initial") setRemoteRev({ rev: board.rev, by: board.updatedBy });
-        setStatus(`r${board.rev} ${reason || "updated"}`);
         track("board:synced", { rev: board.rev, by: board.updatedBy, reason: reason || "updated" });
       } catch (err) {
         console.warn("[excalidraw] remote pull failed:", err);
@@ -641,7 +646,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         } else if (!preview) {
           setNotice({ label: "同步", value: "读取失败", delta: message.slice(0, 90), tone: "danger" });
         }
-        setStatus(`sync failed: ${message.slice(0, 80)}`);
         if (!preview) track("board:load-failed", { boardId: target, reason: reason || "updated", error: message.slice(0, 200) });
       }
     },
@@ -719,7 +723,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           : { elements: [], appState: {} };
         const live = elements.filter((e) => !e.isDeleted);
         if (!live.length) {
-          setStatus("nothing to export");
+          // 空画板也能点到导出（侧栏只在 `exporting` 为真时禁用按钮），所以这里
+          // 必须给出一句用户能看见的话，而不是点了什么都不发生。
+          setNotice({ label: `导出 ${format.toUpperCase()}`, value: "空画板", delta: "画布上没有可导出的内容", tone: "warning" });
           return;
         }
 
@@ -745,7 +751,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // up named `.svg` once, and a wrong file is worse than a failed export.
         const kind = await sniffBlob(blob);
         if (kind !== format) {
-          setStatus(`export produced ${kind}, not ${format}`);
+          setNotice({ label: `导出 ${format.toUpperCase()}`, value: "导出内容与格式不符", delta: `生成的是 ${kind}，不是 ${format}`, tone: "danger" });
           track("board:export-mismatch", { format, produced: kind, bytes: blob.size });
           return;
         }
@@ -765,11 +771,12 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // write failed" are different events; collapsing them into one status is
         // how a real failure gets read as a user action.
         //
-        // They go to the panel now, not to `setStatus`. `setStatus` only ever
-        // reached a debug line painted over the canvas, so these four carefully
-        // separated outcomes were written where nobody reads them — and the
-        // export buttons have just moved to the panel, which makes the panel the
-        // surface the user is looking at while one of these happens.
+        // They go to the panel now, not to a debug line painted over the canvas
+        // (that line was removed with the unused status state in 1.4.3 · WB-106).
+        // It only ever reached a step-0 probe, so these four carefully separated
+        // outcomes were written where nobody reads them — and the export buttons
+        // have just moved to the panel, which makes the panel the surface the
+        // user is looking at while one of these happens.
         const label = `导出 ${format.toUpperCase()}`;
         switch (result.outcome) {
           case "saved":
@@ -824,8 +831,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * The draft is still sitting on the canvas and Excalidraw will not fire
    * another `onChange` until the user draws again, so without this a transient
    * failure costs those strokes permanently — and silently, since the only
-   * status line that mentioned it (`setStatus`) stopped being drawn anywhere
-   * when the dock went away.
+   * status line that mentioned it stopped being drawn anywhere when the dock went
+   * away (and its state was removed outright in 1.4.3 · WB-106).
    */
   const scheduleRetry = useCallback(() => {
     clearTimeout(retryTimer.current);
@@ -845,7 +852,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   }, []);
 
   const flush = useCallback(async () => {
-    setStatus("saving");
     setSaveState("saving");
     const savingBoard = loadedBoardId.current;
     const result = await session.current.flush();
@@ -857,22 +863,27 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     }
     if (result.ok) {
       retryCount.current = 0;
-      setStatus(`saved r${session.current.state.rev}`);
+      setSaveFailure(null);
       setSaveState(session.current.dirty() ? "pending" : "saved");
       if (!session.current.dirty()) void draftStore.current.remove(savingBoard, draftOwner.current).catch(() => {});
-      if (result.kind === "saved") await pullRemote("saved");
     } else if (result.kind === "conflict") {
       setSaveState("conflict");
-      setStatus("conflict");
       setConflictDraft(session.current.state.draft);
     } else {
+      const failure = classifySaveFailure(result.error);
+      setSaveFailure({ ...failure, boardId: savingBoard });
       setSaveState("failed");
-      setStatus("save failed");
-      setNotice({ label: "自动保存", value: "保存失败", delta: "草稿已保留，暂不切换画板", tone: "danger" });
-      scheduleRetry();
+      setNotice({
+        label: "自动保存",
+        value: "保存失败",
+        delta: `${failure.message}，修改尚未保存，内容仍在画布上`,
+        tone: "danger",
+      });
+      if (failure.retryable) scheduleRetry();
+      else clearTimeout(retryTimer.current);
     }
     return result;
-  }, [scheduleRetry, pullRemote, detachDeletedBoard]);
+  }, [scheduleRetry, detachDeletedBoard]);
 
   flushRef.current = flush;
 
@@ -914,10 +925,11 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       session.current.adopt(board);
       applyRemoteScene(board.scene, { refreshStickyNotes: true });
       setConflictDraft(null);
+      setSaveFailure(null);
       setSaveState("saved");
       void draftStore.current.remove(board.id, draftOwner.current).catch(() => {});
     } catch (err) {
-      setNotice({ label: "同步", value: "读取失败", delta: "本地草稿已保留", tone: "danger" });
+      setNotice({ label: "同步", value: "读取失败", delta: "修改尚未保存，内容仍在画布上", tone: "danger" });
     }
   }, [applyRemoteScene]);
 
@@ -931,13 +943,12 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     // other board) and not there (the other writer's version is now current).
     // Say so instead of dropping them in silence.
     if (draft.boardId && draft.boardId !== loadedBoardId.current) {
-      setStatus("冲突草稿已失效（已切到别的画板）");
+      setNotice({ label: "冲突", value: "草稿已失效", delta: "已切到别的画板，这份草稿没有写回", tone: "warning" });
       track("board:conflict-abandoned", { boardId: draft.boardId, current: loadedBoardId.current });
       return;
     }
     const lease = session.current.lease();
     const scene = { elements: draft.elements, appState: draft.appState, files: draft.files };
-    setStatus("saving");
     resolvingConflict.current = true;
     try {
       // No pre-read here: the CAS save refuses a missing board itself (404
@@ -954,19 +965,18 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         saveTimer.current = setTimeout(() => flushRef.current?.(), SAVE_DEBOUNCE_MS);
       }
       setConflictDraft(null);
+      setSaveFailure(null);
       setSaveState(session.current.dirty() ? "pending" : "saved");
       if (!session.current.dirty()) void draftStore.current.remove(draft.boardId, draftOwner.current).catch(() => {});
       retryCount.current = 0;
-      setStatus(`saved r${rev}`);
       track("board:conflict-forced", { rev, elements: scene.elements.length });
     } catch (err) {
-      // Same rule for failures: a late error must not paint a notice or status
-      // onto a board the user has already switched to.
+      // Same rule for failures: a late error must not paint a notice onto a board
+      // the user has already switched to.
       if (!session.current.valid(lease)) return;
       if (err?.status === 404) {
         // The board was deleted in another window or by the agent. Keep the
         // draft and say so; the server refused the write, nothing was created.
-        setStatus("画板已被删除");
         setNotice({
           label: "保存",
           value: "画板已被删除",
@@ -976,9 +986,14 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         track("board:conflict-vanished", { boardId: draft.boardId });
         return;
       }
-      setStatus("save failed");
-      setNotice({ label: "保存", value: "保存失败", delta: "冲突草稿已保留，请重试", tone: "danger" });
-      console.warn("[excalidraw] forced save failed:", err);
+      const failure = classifySaveFailure(err);
+      setNotice({
+        label: "保存",
+        value: "保存失败",
+        delta: `${failure.message}，修改尚未保存，内容仍在画布上`,
+        tone: "danger",
+      });
+      console.warn("[excalidraw] forced save failed:", { status: failure.status, code: failure.code });
     } finally {
       resolvingConflict.current = false;
     }
@@ -1061,7 +1076,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           // Ownership is NOT claimed here. A failed load leaves the previous
           // board on the canvas, and claiming the new id would let the next
           // autosave write that content into a board the user never opened.
-          setStatus("no such board");
+          // 目标画板不存在也要说一声：这块分支没有任何其他提示（同文件的 catch 分支有）。
+          setNotice({ label: "切换画板", value: "画板不存在", delta: "目标画板可能已被删除", tone: "warning" });
           return;
         }
         clearTimeout(saveTimer.current);
@@ -1072,6 +1088,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         session.current.adopt(board);
         setConflictDraft(null);
         setRecoverableDraft(null);
+        setSaveFailure(null);
         setSaveState("saved");
         setLoadError(null);
         // Claim the canvas only now that there is a scene to put on it.
@@ -1083,7 +1100,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // A switch is a new board, so it gets framed; see `fitSceneToContent` for
         // why this is not done on every repaint.
         fitSceneToContent(board.scene.elements);
-        setStatus(`r${board.rev} switched`);
         track("board:switched", { boardId: next, rev: board.rev });
         // Update the claim heldBoardId right away so the backend can prefer this
         // main canvas for the new board.
@@ -1094,7 +1110,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         if (token !== loadToken.current) return;
         const message = describeLoadError(err);
         setLoadError({ boardId: next, message });
-        setStatus(`switch failed: ${message.slice(0, 80)}`);
         if (!preview) setNotice({ label: "读取画板", value: "失败", delta: message.slice(0, 90), tone: "danger" });
         if (!preview) track("board:load-failed", { boardId: next, error: message.slice(0, 200) });
         console.warn("[excalidraw] switch failed:", err);
@@ -1142,9 +1157,14 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const switchTo = useCallback(
     async (next) => {
       if (!next || (next === loadedBoardId.current && readyToEdit.current)) return;
-      if (await applyBoard(next)) await switchBoard(next);
+      if (await applyBoard(next)) {
+        // 切板成功后把键盘焦点交还画布（1.4.3 · WB-106）：见 `focusCanvas` 的注释，
+        // 用户下一步就是在新画板上落笔，不该先点一下空白画布才认键。
+        focusCanvas();
+        await switchBoard(next);
+      }
     },
-    [applyBoard],
+    [applyBoard, focusCanvas],
   );
 
   switchToRef.current = switchTo;
@@ -1159,7 +1179,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       return;
     }
     if (session.current.state.boardId === target) {
-      setStatus("retrying");
       await pullRemote("retry", { force: true });
       return;
     }
@@ -1180,32 +1199,22 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * and the canvas would sit in the old theme until the user toggled twice.
    */
   useEffect(() => {
-    if (preview) return;
-    const apply = (snapshot) => {
-      // Attribute first, measure second. Reversing these measures the previous
-      // theme: the host swaps the sheet and notifies on the same tick, so a
-      // measure-then-set order reads the old stylesheet.
-      syncHostThemeAttribute(snapshot?.theme, document);
-      setTheme(resolveAppearance(snapshot, document));
+    // 跟随宿主主题（1.4.3 · WB-114）：设属性、注入样式表、同一个 cssUrl 不重复 fetch、
+    // 以及退订，全部归 hostTheme.js 的共享实现；这里只把快照翻成本卡的明暗。
+    // 预览卡也走这条路：预览要跟宿主主题，但不写盘（onChange 里还有写盘守卫）。
+    const measure = (snapshot) => setTheme(resolveAppearance(snapshot, document));
+    const off = followHostTheme(hana.theme, { onSnapshot: measure });
+    // One more pass on the next frame. The host's stylesheet is injected
+    // asynchronously (`fetch`, then a `<style>` append to `<head>`), so at
+    // subscribe time the sheet for the new theme may not be in the document
+    // yet, and the measurement answers with the old theme's colours.
+    // 只重量一次，不重新注入：注入与去重都已在共享实现里。
+    const raf = requestAnimationFrame(() => measure(hana.theme?.getSnapshot?.()));
+    return () => {
+      cancelAnimationFrame(raf);
+      off();
     };
-    try {
-      apply(hana.theme?.getSnapshot?.());
-      const off = hana.theme?.subscribe?.(apply);
-      // One more pass on the next frame. The host's stylesheet is injected
-      // asynchronously (`fetch`, then a `<style>` append to `<head>`), so at
-      // subscribe time the sheet for the new theme may not be in the document
-      // yet, and the measurement answers with the old theme's colours.
-      const raf = requestAnimationFrame(apply);
-      return () => {
-        cancelAnimationFrame(raf);
-        off?.();
-      };
-    } catch (err) {
-      // No theme surface here: keep the seeded value and the fallback colours.
-      // Loud, for the same reason as the other catch.
-      console.warn("[excalidraw] host theme subscribe failed, staying on the seeded theme:", err);
-    }
-  }, [preview]);
+  }, []);
 
   // A remembered choice wins over the default, so reopening the card lands on
   // the scene the user was last looking at. A preview card overrides both: it
@@ -1223,7 +1232,6 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     initialData
       .then((scene) => {
         setCount(scene?.elements?.length ?? 0);
-        setStatus("saved");
         const painted = loadedBoardId.current;
         if (!painted) {
           return;
@@ -1252,7 +1260,13 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           setLoadingScene(Boolean(loadedBoardId.current) && !readyToEdit.current);
         });
       })
-      .catch(() => setStatus("saved"));
+      // 初始化失败不得再说成已保存（1.4.3 · WB-106）：这一支以前写的是 "saved"。
+      // 这条链几乎不会抛错（`loadBoardScene` 自吞异常、`pullRemote` 自己 catch），
+      // 所以保留 warn 便于定位，同时给用户一句实话。
+      .catch((err) => {
+        console.warn("[excalidraw] initial board load failed:", err);
+        setNotice({ label: "读取画板", value: "初始化失败", delta: String(err?.message || err).slice(0, 90), tone: "danger" });
+      });
   }, [api, initialData, pullRemote, preview, fitSceneToContent]);
 
   // Someone else wrote a board — the agent through its tool, or another
@@ -1270,6 +1284,11 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         detachDeletedBoard(pulse.boardId);
         return;
       }
+      // A pulse for a board this page is not showing says nothing about what is on
+      // the canvas. Pulling anyway made every open card re-read its own board — a
+      // full read and parse on the backend — for an answer it already had. `pulse`
+      // is null when the signal read failed, and that fallback must still pull.
+      if (pulse?.boardId && pulse.boardId !== loadedBoardId.current) return;
       if (session.current.state.saving) return; // CAS completion reports any competing write.
       // Skip our own write without pulling. The signal carries the revision it
       // belongs to, so the comparison costs one small storage read — while
@@ -1339,6 +1358,10 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // Same as a row click, including handing the canvas the keyboard back:
         // the user is about to draw on whatever this just swapped in.
         await switchTo(id);
+        // 面板是一个独立文档，点完行之后键盘焦点留在面板里，不会自己回到画布；
+        // `switchTo` 的成功路径已经调过一次，这里再调是为了覆盖「点了当前这块板」：
+        // 那时 `switchTo` 提前返回，不会聚焦。`focusCanvas` 是幂等的。
+        focusCanvas();
         return;
       }
       if (kind === "export") {
@@ -1346,7 +1369,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         await handleExport(command.format);
       }
     },
-    [switchTo, handleExport, flush, detachDeletedBoard],
+    [switchTo, handleExport, flush, detachDeletedBoard, focusCanvas],
   );
 
   /**
@@ -1767,10 +1790,10 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           </button>
         </div>
       )}
-      {!preview && saveState === "failed" && !conflictDraft && (
+      {!preview && saveState === "failed" && !conflictDraft && saveFailure && saveFailure.boardId === activeId && (
         <div className="board-save-status board-save-status--failed" role="alert">
           <span className="board-save-status__dot" aria-hidden="true" />
-          <span>保存失败，草稿已保留</span>
+          <span>{`保存失败：${saveFailure.message}。修改尚未保存，内容仍在画布上`}</span>
           <button type="button" className="board-save-status__retry" onClick={flush}>重试保存</button>
         </div>
       )}

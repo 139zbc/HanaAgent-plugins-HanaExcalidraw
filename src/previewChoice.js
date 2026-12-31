@@ -1,22 +1,39 @@
 /**
  * Which board one preview card is bound to.
  *
- * `hana.state` keeps the choice for this process: scrolling the card away,
- * reloading the page, and an app reload all read it back. Exiting HanaAgent
- * drops that memory. The durable copy is one storage key per card instance,
- * so two preview cards in the same conversation do not overwrite each other,
- * and a late-mounting card does not inherit whichever board was shared last.
+ * 1.4.6: every preview card route carries its own `pc` (`?board=<id>&pc=<32 hex>`,
+ * or `?pc=<32 hex>`). The durable copy of a card's choice is one storage key per
+ * `pc` (`ui:previewBinding.<pc>`), so the card survives reopen with a new host
+ * instance id, detaching, and an app restart. A card opened without a usable
+ * `pc` keeps the 1.4.5 rule: one storage key per host-stamped card instance id,
+ * and without one only the per-instance `hana.state` slot (session). Neither is
+ * ever shared between cards and neither falls back to a global "last shared"
+ * board.
  *
- * The key is derived only from the host-stamped card instance id. A missing
- * or odd id is refused rather than folded into a shared key.
+ * `pc` is a binding key, never an identity: it is only ever read from the card
+ * route / alias record. The host-stamped instance id comes from
+ * `hana.surface.getContext()` only (never from `pc`), and the two are kept
+ * apart by source — task claims read the host id, durable keys read `pc` first.
+ * A host instance id that happens to look like 32 hex is still a valid
+ * instance id; the shape alone never decides what a value is.
+ *
+ * The alias index (`ui:previewAlias.<instanceId>` → `{ pc, boardId }`) only
+ * points at the pc key and the original route board when the host strips the
+ * route query on reopen. It never copies a manual choice and never writes the
+ * legacy `ui:previewChoice.<instanceId>` key.
  */
 
 import { unwrapStored } from "./storageValue.js";
 
 export const PREVIEW_CHOICE_PREFIX = "ui:previewChoice.";
+export const PREVIEW_BINDING_PREFIX = "ui:previewBinding.";
+export const PREVIEW_ALIAS_PREFIX = "ui:previewAlias.";
 
 /** Host card instance ids observed in chat are `a_` plus hex. Keep the alphabet tight. */
 const INSTANCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** A preview card's own route token: 32 lowercase hex. Binding key only. */
+const PREVIEW_PC = /^[0-9a-f]{32}$/;
 
 /**
  * Board ids travel in routes, storage keys and URLs. Same rule as the backend
@@ -50,12 +67,73 @@ export function previewBoardIdFromQuery(search) {
 }
 
 /**
+ * `pc` from a card route: exactly one `pc` value and it must be 32 lowercase
+ * hex, character for character. Duplicates, other values or other cases are
+ * refused as if absent (the card then behaves like a 1.4.5 card).
+ *
+ * @param {unknown} pc
+ * @returns {string | null}
+ */
+export function normalizePreviewPc(pc) {
+  return typeof pc === "string" && PREVIEW_PC.test(pc) ? pc : null;
+}
+
+/**
+ * Read the card's own `?pc=` token from a preview route. Same strictness as
+ * the board parameter: one value only, exact 32 lowercase hex.
+ *
+ * @param {unknown} search
+ * @returns {string | null}
+ */
+export function previewPcFromQuery(search) {
+  if (typeof search !== "string" || !search) return null;
+  let params;
+  try {
+    params = new URLSearchParams(search);
+  } catch {
+    return null;
+  }
+  const values = params.getAll("pc");
+  if (values.length !== 1) return null;
+  return normalizePreviewPc(values[0]);
+}
+
+/**
+ * Both display hints a preview route may carry.
+ * @param {unknown} search
+ * @returns {{ boardId: string | null, pc: string | null }}
+ */
+export function previewRouteFromQuery(search) {
+  return { boardId: previewBoardIdFromQuery(search), pc: previewPcFromQuery(search) };
+}
+
+/**
  * @param {unknown} cardInstanceId
  * @returns {string | null}
  */
 export function previewChoiceKey(cardInstanceId) {
   const id = normalizeInstanceId(cardInstanceId);
   return id ? PREVIEW_CHOICE_PREFIX + id : null;
+}
+
+/**
+ * Durable per-card key for a card that carries its own route token.
+ * @param {unknown} pc
+ * @returns {string | null}
+ */
+export function previewBindingKey(pc) {
+  const id = normalizePreviewPc(pc);
+  return id ? PREVIEW_BINDING_PREFIX + id : null;
+}
+
+/**
+ * Index key: host card instance id → the card's `pc` and original route board.
+ * @param {unknown} cardInstanceId
+ * @returns {string | null}
+ */
+export function previewAliasKey(cardInstanceId) {
+  const id = normalizeInstanceId(cardInstanceId);
+  return id ? PREVIEW_ALIAS_PREFIX + id : null;
 }
 
 /**
@@ -113,6 +191,25 @@ export function previewChoiceSource(raw) {
 }
 
 /**
+ * Validate an alias record read back from `ui:previewAlias.<instanceId>`.
+ * Only `{ pc, boardId }` is meaningful; anything without a strict `pc` is
+ * ignored, and the board must be a safe id (or null).
+ *
+ * @param {unknown} raw
+ * @returns {{ pc: string, boardId: string | null } | null}
+ */
+export function previewAliasRecord(raw) {
+  const value = unwrapStored(raw);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const pc = normalizePreviewPc(value.pc);
+  if (!pc) return null;
+  return {
+    pc,
+    boardId: isSafePreviewBoardId(value.boardId) ? value.boardId : null,
+  };
+}
+
+/**
  * Same-process state wins when it has an id. After a restart that slot is
  * empty, and the per-card storage record is the one that remains.
  * Neither record is allowed to fall through to a global "last shared" board.
@@ -162,7 +259,9 @@ export function resolvePreviewStart({
   storageRaw = null,
   queryBoardId = null,
   viewStateBoardId = null,
+  pcScoped = false,
 } = {}) {
+  if (pcScoped) return resolvePcScopedStart({ storageRaw, queryBoardId, viewStateBoardId });
   const remembered = resolvePreviewChoice({ stateRaw, storageRaw });
   if (remembered && remembered.source !== "auto") {
     return { boardId: remembered.boardId, source: "manual" };
@@ -175,6 +274,73 @@ export function resolvePreviewStart({
   }
   if (remembered) return { boardId: remembered.boardId, source: "auto" };
   return null;
+}
+
+/**
+ * Startup decision for a card whose choice is scoped by its own `pc`
+ * (route `?pc=`, or the `pc` recovered from the instance alias).
+ *
+ * Priority: a manual pick > the route's own `?board=` (original board opens
+ * automatically) > the durable automatic association (task binding) > the
+ * original route board recorded in the alias > the same-view slot. A durable
+ * `auto` beats `viewState` on purpose: `viewState` belongs to the view and can
+ * be left over from whatever else that view showed, while the `auto` record is
+ * this card's own binding.
+ *
+ * @param {{ storageRaw?: unknown, queryBoardId?: unknown, aliasBoardId?: unknown, viewStateBoardId?: unknown }} [sources]
+ * @returns {{ boardId: string, source: "manual" | "query" | "auto" | "alias" | "viewState" } | null}
+ */
+export function resolvePcScopedStart({
+  storageRaw = null,
+  queryBoardId = null,
+  aliasBoardId = null,
+  viewStateBoardId = null,
+} = {}) {
+  // A stored board that is not a safe board id is treated as absent, so a
+  // corrupt record can never shadow a valid route board.
+  const rememberedRaw = resolvePreviewChoice({ storageRaw });
+  const remembered = rememberedRaw && isSafePreviewBoardId(rememberedRaw.boardId) ? rememberedRaw : null;
+  if (remembered && remembered.source !== "auto") {
+    return { boardId: remembered.boardId, source: "manual" };
+  }
+  if (isSafePreviewBoardId(queryBoardId)) {
+    return { boardId: queryBoardId, source: "query" };
+  }
+  if (remembered) return { boardId: remembered.boardId, source: "auto" };
+  if (isSafePreviewBoardId(aliasBoardId)) {
+    return { boardId: aliasBoardId, source: "alias" };
+  }
+  if (isSafePreviewBoardId(viewStateBoardId)) {
+    return { boardId: viewStateBoardId, source: "viewState" };
+  }
+  return null;
+}
+
+/**
+ * Whether a choice should be written to this card's durable record, and as
+ * which source.
+ *
+ * - A manual pick is always explicit and is always written (even when the
+ *   earlier read was unknown: the person just chose it).
+ * - When the stored record could not be read (timeout, rejection), an
+ *   automatic association must NOT be written back: it could overwrite an
+ *   older manual pick that this page simply failed to read.
+ * - A `pc`-scoped card never writes the route's own board or the view-state
+ *   slot back as `auto`: the route board is already in the route, and a
+ *   view-state slot is not this card's record.
+ * - Without a `pc`, the 1.4.5 meaning is kept: query / viewState / binding
+ *   associations are stored as `auto` so a later explicit pick still wins.
+ *
+ * @param {{ source?: string, pcScoped?: boolean, readUnknown?: boolean }} [options]
+ * @returns {{ remember: boolean, storedSource: "manual" | "auto" }}
+ */
+export function previewRememberPlan({ source = "manual", pcScoped = false, readUnknown = false } = {}) {
+  if (source === "manual") return { remember: true, storedSource: "manual" };
+  if (readUnknown) return { remember: false, storedSource: "auto" };
+  if (pcScoped && (source === "query" || source === "viewState" || source === "alias")) {
+    return { remember: false, storedSource: "auto" };
+  }
+  return { remember: true, storedSource: "auto" };
 }
 
 /**
@@ -224,4 +390,56 @@ export function waitForCardInstanceId(surface, timeoutMs = 1500) {
     });
     timer = setTimeout(() => finish(surface.getContext?.() ?? null), timeoutMs);
   });
+}
+
+/**
+ * Keep watching for the host-stamped card instance id after the startup wait
+ * gave up. Calls `onId` once with the first valid id and then stops watching.
+ * Returns a stop function; a surface without `onContextChanged` (or one that
+ * already carries an id) simply never calls back.
+ *
+ * Only this card's own surface is watched, so a late id can never be borrowed
+ * from another card.
+ *
+ * @param {any} surface `hana.surface`
+ * @param {(id: string) => void} onId
+ * @returns {() => void}
+ */
+export function watchCardInstanceId(surface, onId) {
+  if (!surface || typeof surface.onContextChanged !== "function") return () => {};
+  let settled = false;
+  let off = null;
+  const stop = () => {
+    if (!off) return;
+    const undo = off;
+    off = null;
+    try {
+      undo();
+    } catch {
+      /* best-effort unsubscribe */
+    }
+  };
+  const finish = (context) => {
+    if (settled) return;
+    const id = cardInstanceIdFromContext(context);
+    if (!id) return;
+    settled = true;
+    stop();
+    try {
+      onId?.(id);
+    } catch (error) {
+      console.warn("[excalidraw] preview late instance id handler failed:", error?.message || error);
+    }
+  };
+  try {
+    off = surface.onContextChanged((next) => finish(next)) || null;
+  } catch {
+    return () => {};
+  }
+  // The id may have landed between the wait's deadline and this subscription.
+  finish(surface.getContext?.() ?? null);
+  return () => {
+    settled = true;
+    stop();
+  };
 }

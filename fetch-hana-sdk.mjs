@@ -28,8 +28,8 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** 仓库根 = 本文件所在目录（package.json 也在这里）。 */
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -53,36 +53,89 @@ const ENTRY = join("app-contract", "server-client.js");
  * 只取 `package/dist/` 前缀，其余（`package.json` 等）不落盘：平铺后目录名就是
  * `dist/`，留着 `package.json` 反而会让人以为这里是 npm 包。
  */
-function unpackSdkDist(tgzPath, dest) {
+/**
+ * 归档条目路径是否可安全拼到 `dest/` 下：按 `/`、`\` 切段，拒绝空段、`.`、`..`、
+ * 绝对路径段、含冒号的段与 Windows 会抹掉的尾点/尾空格段。只看整段，
+ * 所以 `a..b.js` 这类含双点的合法文件名不受影响。路径字段不做 trim，避免
+ * 尾空格/尾点被掩盖后写到一个实际不同的名字上。
+ */
+function isSafeArchivePath(p) {
+  if (!p) return false;
+  if (p.startsWith("/") || p.startsWith("\\")) return false;
+  if (/[.: ]$/.test(p)) return false;
+  const segments = p.split(/[\\/]/);
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return false;
+    if (seg.includes(":")) return false;
+    if (seg.endsWith(".") || seg.endsWith(" ")) return false;
+  }
+  return true;
+}
+
+/** 解析后仍须位于 `dest` 目录之内（防 `..` 与盘符绕过）。 */
+function isInsideDest(dest, target) {
+  const root = resolve(dest);
+  const full = resolve(root, target);
+  return full === root || full.startsWith(root + sep);
+}
+
+/**
+ * 严格解析 tar 的 size 字段：去掉 NUL 与两端空格后必须是非空八进制数字，
+ * 且换算结果为非负安全整数。负数、非八进制、溢出、空字段都直接抛错，
+ * 避免 size 坏掉时 offset 不前进或数据被悄悄截断。
+ */
+function parseEntrySize(raw) {
+  const text = raw.replace(/\0.*$/, "").trim();
+  if (!text || !/^[0-7]+$/.test(text)) {
+    throw new Error(`[fetch-hana-sdk] tar size 字段非法：${JSON.stringify(raw)}`);
+  }
+  const size = Number.parseInt(text, 8);
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error(`[fetch-hana-sdk] tar size 超出安全整数范围：${text}`);
+  }
+  return size;
+}
+
+export function unpackSdkDist(tgzPath, dest) {
   const buf = gunzipSync(readFileSync(tgzPath));
   const BLOCK = 512;
   let offset = 0;
   let pendingLongName = null;
   let written = 0;
 
-  const field = (start, len) =>
-    buf.subarray(offset + start, offset + start + len).toString("utf8").replace(/\0.*$/, "").trim();
+  // 路径字段只去 NUL，不 trim：尾巴上的空格/点必须原样参与安全校验。
+  const rawField = (start, len) =>
+    buf.subarray(offset + start, offset + start + len).toString("utf8").replace(/\0.*$/, "");
 
   while (offset + BLOCK <= buf.length) {
     // 连续两个空块是文件结束标记。
     if (buf.subarray(offset, offset + BLOCK).every((b) => b === 0)) break;
 
-    const size = parseInt(field(124, 12) || "0", 8);
+    const size = parseEntrySize(buf.subarray(offset + 124, offset + 136).toString("utf8"));
     const type = String.fromCharCode(buf[offset + 156] || 0x30);
     const dataStart = offset + BLOCK;
     const dataEnd = dataStart + size;
+    if (dataEnd > buf.length) {
+      throw new Error(
+        `[fetch-hana-sdk] tar 条目数据被截断：声明 ${size} 字节，仅剩 ${buf.length - dataStart} 字节`,
+      );
+    }
 
     if (type === "L") {
       // GNU long name：文件名存在数据块里，作用在下一个条目上。
       pendingLongName = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
     } else if (type === "0" || type === "\0") {
-      const name = pendingLongName || field(0, 100) + field(345, 155);
+      const shortName = rawField(0, 100);
+      const prefixField = rawField(345, 155);
+      // USTAR：prefix 在前、name 在后，中间用 `/` 连接；GNU longname 已是完整路径。
+      const name = pendingLongName || (prefixField ? `${prefixField}/${shortName}` : shortName);
       pendingLongName = null;
       const prefix = "package/dist/";
       if (name.startsWith(prefix)) {
         const rel = name.slice(prefix.length);
-        // 不信任归档内容：越界路径写出去会落到 sdk/ 之外。
-        if (rel && !rel.includes("..") && !rel.startsWith("/")) {
+        // 不信任归档内容：原始路径与剥离前缀后的路径都要过段检查，
+        // 写入前再 resolve 确认仍落在 dest 之内，否则会落到 sdk/ 之外。
+        if (isSafeArchivePath(name) && isSafeArchivePath(rel) && isInsideDest(dest, rel)) {
           const target = join(dest, rel);
           mkdirSync(dirname(target), { recursive: true });
           writeFileSync(target, buf.subarray(dataStart, dataEnd));
@@ -184,7 +237,11 @@ function main() {
   return 0;
 }
 
-process.exitCode = main();
+// 只有直接执行才跑 main；被测试 import 时不碰本机 sdk/ 与 HANA_HOME。
+const entry = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
+if (entry === import.meta.url) {
+  process.exitCode = main();
 
-// 让 `node fetch-hana-sdk.mjs` 单独可执行时也拿到非零退出码。
-if (process.exitCode !== 0) process.exit(process.exitCode);
+  // 让 `node fetch-hana-sdk.mjs` 单独可执行时也拿到非零退出码。
+  if (process.exitCode !== 0) process.exit(process.exitCode);
+}

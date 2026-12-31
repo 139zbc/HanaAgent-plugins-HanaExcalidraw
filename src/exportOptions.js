@@ -84,9 +84,3 @@ export function renderScale(width, height, { limit = RENDER_MAX_SIDE, scale = 1 
     height: Math.max(1, Math.round(h * applied)),
   };
 }
-
-/**
- * Empty default retained for callers exporting scenes without images.
- * Image exports must pass the referenced scene's files instead.
- */
-export const EXPORT_FILES = Object.freeze({});

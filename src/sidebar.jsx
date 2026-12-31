@@ -16,6 +16,7 @@ import {
   subscribeBoardStatus,
 } from "./boardClient.js";
 import { connectHost, track } from "./hostBridge.js";
+import { followHostTheme } from "./hostTheme.js";
 import "./theme-fallback.css";
 import "./sidebar.css";
 
@@ -52,6 +53,46 @@ const $ = (id) => document.getElementById(id);
 /** Re-fetching the list on every signal would be fine; this just avoids the pile-up. */
 const REFRESH_DEBOUNCE_MS = 120;
 
+/**
+ * Bounds for the active-board delete request (WB-112).
+ *
+ * `sendBoardCommand` resolves `true` as soon as the storage write succeeds, so
+ * it cannot tell whether a card received the command. Every wait here is
+ * bounded: a hung send or summary read resolves as `timedOut` instead of
+ * leaving the panel stuck. Only an active-board delete waits at all — switch,
+ * export and create stay fire-and-forget.
+ */
+const COMMAND_SEND_TIMEOUT_MS = 3000;
+const COMMAND_DELETE_CONFIRM_MS = 4000;
+const COMMAND_SUMMARY_TIMEOUT_MS = 3000;
+
+/**
+ * Race `promise` against a timer that is always cleared, and register it so an
+ * unmount can clear it too. Never rejects.
+ */
+function bounded(promise, ms, timers) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = 0;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      timers?.delete(timer);
+      resolve(result);
+    };
+    timer = setTimeout(() => finish({ timedOut: true }), ms);
+    timers?.add(timer);
+    Promise.resolve(promise).then(
+      (value) => finish({ timedOut: false, value }),
+      (error) => finish({ timedOut: false, error }),
+    );
+  });
+}
+
+/** Just the timer half of `bounded`; the timer is cleared on unmount. */
+const pause = (ms, timers) => bounded(new Promise(() => {}), ms, timers);
+
 const TYPE_LABEL = {
   rectangle: "框",
   ellipse: "椭圆",
@@ -81,55 +122,6 @@ function ago(ts) {
   if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
   if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
   return `${Math.round(s / 86400)} 天前`;
-}
-
-/* ------------------------------------------------------------------ *
- * Host theme
- * ------------------------------------------------------------------ */
-
-/**
- * Follow the host theme.
- *
- * Two halves, both necessary. The theme stylesheet is written against
- * `[data-theme="…"]`, and nothing in the page sets that attribute — so even an
- * injected sheet matches nothing. And the SDK only injects the sheet when the
- * theme *changes*, never on first load, even though the first snapshot already
- * carries `cssUrl`. So the first injection has to be done by hand or the panel
- * sits on the fallback colours until the user changes theme once.
- */
-function followHostTheme() {
-  const STYLE_ATTR = "data-hana-theme-style";
-  const inject = async (cssUrl) => {
-    if (typeof cssUrl !== "string" || !cssUrl) return;
-    try {
-      const response = await fetch(cssUrl, { credentials: "same-origin" });
-      if (!response.ok) return;
-      const css = await response.text();
-      let el = document.querySelector(`style[${STYLE_ATTR}]`);
-      if (!el) {
-        el = document.createElement("style");
-        el.setAttribute(STYLE_ATTR, "");
-        document.head.appendChild(el);
-      }
-      el.textContent = css;
-    } catch {
-      /* A missing theme sheet is not fatal: theme-fallback.css is the floor. */
-    }
-  };
-  const apply = (snapshot) => {
-    const id = typeof snapshot?.theme === "string" ? snapshot.theme.trim() : "";
-    if (id) document.documentElement.dataset.theme = id;
-    void inject(snapshot?.cssUrl);
-  };
-  try {
-    // `subscribe` fires immediately with the current snapshot, so `apply` runs
-    // once here and once there. It is idempotent, and doing both is what covers
-    // a theme that changed between the two calls.
-    apply(hana.theme.getSnapshot());
-    hana.theme.subscribe(apply);
-  } catch {
-    /* No theme surface on this slot: keep the fallback appearance. */
-  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -315,6 +307,8 @@ function Sidebar() {
   const [activeId, setActiveId] = useState(null);
   const [status, setStatus] = useState({ exporting: "", notice: null });
   const [error, setError] = useState("");
+  /** Inline, non-error line for the active-board delete request (WB-112). */
+  const [deleteNotice, setDeleteNotice] = useState("");
   const [menu, setMenu] = useState(null);
   /** The insertion line, in pixels from the top of the list. */
   const [dropAt, setDropAt] = useState(null);
@@ -348,6 +342,23 @@ function Sidebar() {
    * the menu depend on the menu.
    */
   const menuAtRef = useRef(null);
+  /** Timers owned by the delete-request confirmation, cleared on unmount. */
+  const commandTimersRef = useRef(new Set());
+  /** Bumped on unmount or a newer delete request so late replies are ignored. */
+  const deleteNoticeTokenRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      deleteNoticeTokenRef.current += 1;
+      for (const timer of commandTimersRef.current) clearTimeout(timer);
+      commandTimersRef.current.clear();
+    };
+  }, []);
+
+  const closeMenu = useCallback(() => {
+    menuAtRef.current = null;
+    setMenu(null);
+  }, []);
 
   /* ---- data ---------------------------------------------------------- */
 
@@ -367,10 +378,16 @@ function Sidebar() {
 
   useEffect(() => {
     connectHost();
-    followHostTheme();
+    // 跟随宿主主题（1.4.3 · WB-114）：设属性、注入样式表、同一个 cssUrl 不重复 fetch、
+    // 以及退订，全部交给 hostTheme.js 里的共享实现。
+    const offTheme = followHostTheme(hana.theme);
     void load();
     readActiveBoard().then(setActiveId);
-    return subscribeBoardStatus(setStatus);
+    const offStatus = subscribeBoardStatus(setStatus);
+    return () => {
+      offTheme();
+      offStatus();
+    };
   }, [load]);
 
   /**
@@ -402,20 +419,6 @@ function Sidebar() {
     });
   }, []);
 
-  /* ---- the two things that need the canvas --------------------------- */
-
-  const openBoard = useCallback(
-    (boardId) => {
-      setMenu(null);
-      void sendBoardCommand({ kind: "switch", boardId });
-    },
-    [],
-  );
-
-  const exportBoard = useCallback((format) => {
-    void sendBoardCommand({ kind: "export", format });
-  }, []);
-
   /* ---- file operations ------------------------------------------------ */
 
   /**
@@ -437,6 +440,65 @@ function Sidebar() {
     }
     setError(message);
     return false;
+  }, []);
+
+  /* ---- the two things that need the canvas --------------------------- */
+
+  const openBoard = useCallback(
+    (boardId) => {
+      closeMenu();
+      void sendBoardCommand({ kind: "switch", boardId });
+    },
+    [closeMenu],
+  );
+
+  const exportBoard = useCallback((format) => {
+    void sendBoardCommand({ kind: "export", format });
+  }, []);
+
+  /**
+   * Ask the card to delete the board it is showing, then check once.
+   *
+   * The panel cannot delete a displayed board itself without racing the card's
+   * autosave, and a storage write returning `true` says nothing about whether a
+   * card was open. So the panel shows an inline "requested" line as soon as the
+   * command is sent, waits a bounded time, and then reads the summary at most
+   * once. Any status change is ignored: only the summary can confirm the file
+   * is gone. An unconfirmed result never claims the board is still there and
+   * never invites a second delete attempt.
+   */
+  const requestActiveBoardDelete = useCallback(async (boardId, nextBoardId) => {
+    const token = ++deleteNoticeTokenRef.current;
+    const timers = commandTimersRef.current;
+    const apply = (message) => {
+      if (deleteNoticeTokenRef.current === token) setDeleteNotice(message);
+    };
+    const command = { kind: "delete", boardId, nextBoardId: nextBoardId ?? null };
+    const sent = await bounded(sendBoardCommand(command), COMMAND_SEND_TIMEOUT_MS, timers);
+    if (deleteNoticeTokenRef.current !== token) return;
+    if (sent.timedOut || sent.error || sent.value !== true) {
+      apply("未能把删除请求交给白板页面，请检查白板页面是否已打开");
+      track("panel:command-no-reply", {
+        kind: "delete",
+        reason: sent.timedOut ? "send-timeout" : sent.error ? "send-error" : "send-failed",
+      });
+      return;
+    }
+    apply("已请求删除，请在主画布确认");
+    await pause(COMMAND_DELETE_CONFIRM_MS, timers);
+    if (deleteNoticeTokenRef.current !== token) return;
+    const summary = await bounded(loadBoardSummary(), COMMAND_SUMMARY_TIMEOUT_MS, timers);
+    if (deleteNoticeTokenRef.current !== token) return;
+    const list = summary.timedOut || summary.error ? null : summary.value;
+    if (Array.isArray(list) && !list.some((b) => b.id === boardId)) {
+      apply("画板已删除");
+      return;
+    }
+    apply("未能确认删除结果，请检查白板页面和画板列表");
+    track("panel:command-no-reply", {
+      kind: "delete",
+      reason: summary.timedOut ? "summary-timeout" : summary.error ? "summary-error" : "unconfirmed",
+    });
   }, []);
 
   const run = useCallback(
@@ -501,22 +563,20 @@ function Sidebar() {
         const at = boards.findIndex((b) => b.id === boardId);
         const neighbour = at >= 0 ? boards[at + 1] || boards[at - 1] : null;
         if (boardId === activeId) {
-          await sendBoardCommand({ kind: "delete", boardId, nextBoardId: neighbour?.id ?? null });
+          // The canvas owns the board being shown: it flushes, deletes, and moves
+          // to the neighbour. Confirmation runs on its own so the panel stays
+          // usable, and a missing reply is an inline line — never a panel-side
+          // delete of a board that may still be open in the card.
+          void requestActiveBoardDelete(boardId, neighbour?.id ?? null);
           return;
         }
         const res = await deleteBoard(boardId);
         if (res?.ok) {
-          // Only the board that was on the canvas gets the canvas moved. Taking
-          // it somewhere else to tidy a file the user was not looking at throws
-          // away the drawing in front of them for nothing.
-          if (boardId === activeId) {
-            if (neighbour) await sendBoardCommand({ kind: "switch", boardId: neighbour.id });
-          }
-          track("board:deleted", { boardId, wasActive: boardId === activeId, via: "panel" });
+          track("board:deleted", { boardId, wasActive: false, via: "panel" });
         }
       });
     },
-    [boards, activeId, run],
+    [boards, activeId, run, requestActiveBoardDelete],
   );
 
   const reveal = useCallback(
@@ -846,11 +906,11 @@ function Sidebar() {
             label: `删除「${board.title || board.id}」？里面的内容会一起删掉，无法恢复。`,
           },
           { id: "yes", label: "删除", tone: "danger", action: () => removeBoard(board.id) },
-          { id: "no", label: "取消", action: () => setMenu(null) },
+          { id: "no", label: "取消", action: () => closeMenu() },
         ],
       });
     },
-    [removeBoard],
+    [removeBoard, closeMenu],
   );
 
   const openRowMenu = useCallback(
@@ -879,16 +939,11 @@ function Sidebar() {
   useEffect(() => {
     if (!menu) return;
     const onKey = (e) => {
-      if (e.key === "Escape") setMenu(null);
+      if (e.key === "Escape") closeMenu();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [menu]);
-
-  const closeMenu = useCallback(() => {
-    menuAtRef.current = null;
-    setMenu(null);
-  }, []);
+  }, [menu, closeMenu]);
 
   /* ---- render --------------------------------------------------------- */
 
@@ -942,6 +997,11 @@ function Sidebar() {
       )}
 
       {listError && <div className="bp-text" data-tone="danger">读取失败：{listError}</div>}
+      {deleteNotice && (
+        <div className="bp-text" data-panel-section="board-delete-notice">
+          {deleteNotice}
+        </div>
+      )}
 
       <div className="bp-groupTitle" data-panel-section="board-files">
         <span>画板</span>

@@ -1,6 +1,6 @@
 import { hana } from "@hana/plugin-sdk";
 import { unwrapStored } from "./storageValue.js";
-import { ACTIVE_BOARD_KEY, SHARED_BOARD_KEY } from "../lib/storageKeys.js";
+import { ACTIVE_BOARD_KEY, isDebugEnabled } from "../lib/storageKeys.js";
 import { PARTIAL_RESOURCES } from "../lib/boardFiles.js";
 
 /**
@@ -129,18 +129,8 @@ export async function loadBoardScene(boardId = DEFAULT_BOARD_ID, { onError } = {
   }
 }
 
-export async function loadBoards() {
-  try {
-    const { boards } = await request("/boards");
-    return Array.isArray(boards) ? boards : [];
-  } catch (err) {
-    console.warn("[excalidraw] board list failed:", err?.message || err);
-    return [];
-  }
-}
-
 /**
- * The panel's feed. Deliberately not `loadBoards()`: that returns whole scenes,
+ * The panel's feed. Deliberately not `loadBoard()`: that returns a whole scene,
  * and the panel only needs counts and titles. Shipping 36 elements per board to
  * render five rows is waste the 400px panel does not need.
  *
@@ -219,19 +209,38 @@ export async function moveBoardTo(boardId, to) {
 }
 
 /**
+ * POST one export body. The only place that talks to `/boards/:id/export`.
+ *
+ * `purpose` is what separates the two kinds of file written there (1.4.3 · WB-109):
+ * `"render"` is a picture made for a task (an agent's look at the board) and lands
+ * in `exports/renders/`, where the backend keeps only the newest 20; a body without
+ * it is a file the user asked for and lands in `exports/` root, which is never
+ * cleaned. The backend reads the field, not the caller, so each caller has to say
+ * which one it is.
+ */
+async function postExport(boardId, payload) {
+  return request(`/boards/${encodeURIComponent(boardId)}/export`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
  * Hand a rasterized scene to the backend so it can write it under `dataDir`.
  *
  * Lives here, not in the card component, because this is the module that already
  * holds the `hana` handle. Calling `hana.api.fetch` from a component that never
  * imported `hana` throws a ReferenceError the surrounding try/catch swallows —
  * the button then appears to do nothing at all, which is how this bug presented.
+ *
+ * This is the render-task path (`deliver` on the main card and on the preview
+ * card), so it always says `purpose: "render"`. The signature stays exactly
+ * `{ format, dataUrl, count }` because both call sites — and the tests that pin
+ * them — spell it that way.
  */
 export async function uploadExport(boardId, { format, dataUrl, count }) {
-  return request(`/boards/${encodeURIComponent(boardId)}/export`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ format, dataUrl, count }),
-  });
+  return postExport(boardId, { format, dataUrl, count, purpose: "render" });
 }
 
 /** Strip the `data:...;base64,` prefix, leaving only the encoded bytes. */
@@ -240,11 +249,6 @@ export function base64FromDataUrl(dataUrl) {
   if (!match) throw new Error("not a data URL");
   if (!match[1]) throw new Error("data URL is not base64");
   return match[2] || "";
-}
-
-/** Whether this host can offer a save dialog. Checks the method, not a version. */
-export function canSaveWithDialog() {
-  return typeof hana?.resources?.saveFile === "function";
 }
 
 /** A filename safe on Windows and readable: illegal characters become spaces. */
@@ -339,9 +343,15 @@ function defaultSaveFile() {
   return (input) => hana.resources.saveFile(input);
 }
 
-/** Fallback destination: the app's own `exports/`, written by the backend. */
+/**
+ * Fallback destination: the app's own `exports/`, written by the backend.
+ *
+ * No `purpose` on purpose: this is a file the user asked to export, so it must
+ * land in `exports/` root next to the other user exports rather than in the
+ * rolling `exports/renders/` window that keeps only 20 files.
+ */
 async function writeToAppFolder(boardId, format, dataUrl) {
-  const res = await uploadExport(boardId, { format, dataUrl });
+  const res = await postExport(boardId, { format, dataUrl });
   if (!res?.ok) return { outcome: "failed", detail: res?.error ?? "unknown" };
   return { outcome: "folder", path: res.file, name: res.file, bytes: res.bytes };
 }
@@ -360,22 +370,6 @@ async function writeToAppFolder(boardId, format, dataUrl) {
  * and the card picks it up.
  */
 export const ACTIVE_KEY = ACTIVE_BOARD_KEY;
-
-/**
- * Which board was most recently shared into the conversation.
- *
- * Written by `board_share`. It exists because the host hands a preview card no
- * payload and no query string, and the route must stay query-free to keep
- * matching the manifest's declared `route` exactly — so there is nowhere in the
- * card itself to say *which* board this is.
- *
- * `ui:activeBoard` was carrying that job, and it answers a different question:
- * it is "what the user happens to be looking at". Those coincide only when the
- * agent happens to have just drawn on the board the user was already on, which
- * is the one case where nothing is wrong. Share any other board and the card is
- * titled with the shared board's name while painting a different one.
- */
-export const SHARED_KEY = SHARED_BOARD_KEY;
 
 export async function switchBoard(boardId) {
   try {
@@ -399,6 +393,12 @@ export async function switchBoard(boardId) {
  * the later write replaced the earlier one, so each gets its own.
  */
 export async function probePreview(payload, key = "ui:previewProbe") {
+  // 探针是调试证据，不是功能（1.4.3 · WB-109）：`ui:debug` 没被设成严格的 `true`
+  // 就不写存储。没有这一层，每次场景应用都会往存储里落一条记录，用户的白板上
+  // 平白多出 `ui:previewProbe` / `ui:chromeProbe` 这类键。
+  // 判定放在这儿而不是调用点：两个调用点都照旧调用，开关语义只此一份。
+  // `isDebugEnabled` 按 storage 对象缓存一次读，所以这里不会每 120ms 读一次存储。
+  if (!(await isDebugEnabled(hana?.storage?.global))) return;
   try {
     await hana.storage.global.set(key, { at: Date.now(), ...payload });
   } catch (err) {
@@ -415,41 +415,6 @@ export async function readActiveBoard() {
     const value = unwrapStored(await hana.storage.global.get(ACTIVE_KEY));
     const id = typeof value === "string" ? value : value?.boardId;
     return typeof id === "string" && id ? id : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Which board a preview card should paint.
- *
- * Two keys answer it and the newer timestamp wins, rather than one key being
- * declared the winner. `ui:sharedBoard` is written when the agent shares;
- * `ui:activeBoard` is written whenever the user picks a board by hand. Asking
- * "which happened last" needs no tie-break rule and no window: sharing a board
- * and then switching away is a legitimate sequence that should show the shared
- * one, and switching to a board and then having the agent share something else
- * should show the new one. Either way the later statement is the one the user
- * was last told to look at.
- *
- * Both are best-effort: a card with neither shows `main`, which is the board the
- * app opens on.
- */
-export async function readPreviewBoard() {
-  const pick = (raw) => {
-    const value = unwrapStored(raw);
-    const id = typeof value === "string" ? value : value?.boardId;
-    return typeof id === "string" && id ? { id, at: Number(value?.at) || 0 } : null;
-  };
-  try {
-    const [shared, active] = await Promise.all([
-      hana.storage.global.get(SHARED_KEY),
-      hana.storage.global.get(ACTIVE_KEY),
-    ]);
-    const s = pick(shared);
-    const a = pick(active);
-    if (s && a) return s.at >= a.at ? s.id : a.id;
-    return (s || a)?.id ?? null;
   } catch {
     return null;
   }

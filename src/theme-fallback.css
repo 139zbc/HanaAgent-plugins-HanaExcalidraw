@@ -35,13 +35,14 @@
  * The host injects its sheet as a <style> appended to <head> at runtime, i.e.
  * after this bundle, so it would win anyway — but only by accident of loading
  * order, and it also has to be true *before* the panel sets `data-theme`
- * (see `followHostTheme` in sidebar.jsx), or the first paint reads this file's
+ * (see `followHostTheme` in hostTheme.js), or the first paint reads this file's
  * light colours as if they were the host's. Qualifying it makes the handoff
  * explicit: set the attribute, this file stands down, the host's values are
  * live.
  *
- * The values are the host light theme's own numbers, and sidebar.jsx injects
- * the real sheet after this file. Same priority, later in the document — the
+ * The values are the host light theme's own numbers, and the shared
+ * `followHostTheme` in hostTheme.js injects the real sheet after this file —
+ * for the card as well as the panel. Same priority, later in the document — the
  * real theme wins, and this file is the floor rather than the answer.
  */
 

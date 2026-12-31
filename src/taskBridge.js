@@ -1,3 +1,5 @@
+import { TASK_WAKE_KEY } from "../lib/taskKeys.js";
+import { bounded } from "./bounded.js";
 import { runRender } from "./renderBridge.js";
 import { runMermaidConversion } from "./mermaidTask.js";
 
@@ -31,7 +33,7 @@ import { runMermaidConversion } from "./mermaidTask.js";
  * another board without leaving the one the user is looking at.
  */
 
-export const TASK_WAKE_KEY = "ui:taskWake";
+export { TASK_WAKE_KEY };
 /** Low-frequency fallback when no wake signal arrives. */
 export const DEFAULT_TASK_POLL_MS = 15_000;
 /** One delayed re-claim after a wake loses the main-canvas priority window. */
@@ -52,6 +54,7 @@ export async function waitForTaskBoardReady({
   getHeldBoardId,
   isApiReady,
   isEditable,
+  signal,
   timeoutMs = 6000,
   pollMs = 50,
   sleep = defaultSleep,
@@ -60,6 +63,7 @@ export async function waitForTaskBoardReady({
   if (!taskBoardId) return { waited: false, reason: "no-task-board" };
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
+    signal?.throwIfAborted();
     const held = typeof getHeldBoardId === "function" ? getHeldBoardId() : null;
     if (held && held !== taskBoardId) {
       // Another board is on the canvas: render/convert reads this board from disk.
@@ -71,6 +75,7 @@ export async function waitForTaskBoardReady({
       return { waited: true, reason: "ready" };
     }
     await sleep(pollMs);
+    signal?.throwIfAborted();
   }
   const held = typeof getHeldBoardId === "function" ? getHeldBoardId() : null;
   if (held === taskBoardId
@@ -116,10 +121,25 @@ export function subscribeTaskWake(hanaLike, callback) {
   };
 }
 
-async function postJson(apiFetch, path, payload) {
+
+
+export function taskOutcome(result, response) {
+  if (response?.ok !== true && response?.ok !== false) {
+    return { ok: false, status: "unconfirmed", reason: "finish-unconfirmed" };
+  }
+  if (response.ok && result?.ok === true) return { ok: true, status: "completed", reason: null };
+  const rejected = response.rejected === true || ["lease-expired", "stale-lease", "already-completed", "not-running", "busy", "unknown-task",
+    "board-mismatch", "card-mismatch", "page-mismatch", "invalid-card", "missing-fields"].includes(response.error);
+  const status = rejected ? "rejected" : response.error === "expired" ? "expired" : "failed";
+  const reason = response.reason || (status === "failed" && result?.reason) || response.error || "finish-rejected";
+  return { ok: false, status, reason };
+}
+
+async function postJson(apiFetch, path, payload, signal) {
   if (typeof apiFetch !== "function") throw new Error("hana.api.fetch is unavailable");
   const res = await apiFetch(path, {
     method: "POST",
+    signal,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -196,6 +216,7 @@ export async function executeMermaidTask(task, deps = {}) {
     let existing = null;
     let loadedRev = null;
     let captured = null;
+    let capturedFiles = null;
     let loaded = false;
 
     const load = async (boardId) => {
@@ -223,6 +244,10 @@ export async function executeMermaidTask(task, deps = {}) {
       const before = new Set(existing ?? []);
       captured = (Array.isArray(scene?.elements) ? scene.elements : [])
         .filter((element) => !before.has(element));
+      const files = scene?.files;
+      capturedFiles = files && typeof files === "object" && !Array.isArray(files) && Object.keys(files).length
+        ? files
+        : null;
       return { rev: loadedRev };
     };
 
@@ -244,11 +269,17 @@ export async function executeMermaidTask(task, deps = {}) {
     if (!loaded) {
       return { ok: false, reason: "no-board", error: `场景 ${task?.boardId} 不存在` };
     }
-    return {
+    const elements = captured ?? [];
+    const result = {
       ok: true,
-      elements: captured ?? [],
+      elements,
       baseRev: loadedRev,
     };
+    // Optional keys only when they carry something: a native-only diagram keeps
+    // the exact `{ ok, elements, baseRev }` shape earlier pages/tests rely on.
+    if (capturedFiles) result.files = capturedFiles;
+    if (elements.some((element) => element?.type === "image")) result.fallback = "image";
+    return result;
   } catch (error) {
     return {
       ok: false,
@@ -288,6 +319,8 @@ export function installTaskExecutor(deps = {}) {
     track,
     log = console,
     wakeRetryMs = DEFAULT_WAKE_RETRY_MS,
+    requestTimeoutMs = 5000,
+    executionTimeoutMs = 25000,
   } = deps;
 
   if (role !== "main" && role !== "preview") {
@@ -297,6 +330,12 @@ export function installTaskExecutor(deps = {}) {
     ? deps.pageId
     : (typeof pageIdFactory === "function" ? pageIdFactory() : defaultPageId());
 
+  for (const ms of [requestTimeoutMs, executionTimeoutMs]) {
+    if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2147483647) throw new RangeError("invalid task timeout");
+  }
+  const lifetime = new AbortController();
+  const post = (path, payload) => bounded(lifetime.signal, requestTimeoutMs,
+    signal => postJson(apiFetch, path, payload, signal));
   let disposed = false;
   let busy = false;
   let rerun = false;
@@ -321,6 +360,7 @@ export function installTaskExecutor(deps = {}) {
   };
 
   const report = (phase, error, extra = {}) => {
+    if (disposed) return;
     try {
       log?.warn?.(`[excalidraw] task ${phase} failed:`, error?.message || error);
     } catch {
@@ -345,21 +385,25 @@ export function installTaskExecutor(deps = {}) {
     ? heldBoardId
     : () => read(getHeldBoardId, null);
 
-  const execute = (task) => {
+  const execute = (task, signal) => {
+    const guard = (fn, withSignal = false) => typeof fn !== "function" ? fn : (...args) => {
+      signal.throwIfAborted();
+      return withSignal ? fn(...args, signal) : fn(...args);
+    };
     if (task?.type === "render") {
       return executeRenderTask(task, {
-        resolveScene,
-        exportPng,
-        deliver,
-        heldBoardId: effectiveHeldBoardId,
-        waitUntilReady,
+        resolveScene: guard(resolveScene, true),
+        exportPng: guard(exportPng),
+        deliver: guard(deliver, true),
+        heldBoardId: guard(effectiveHeldBoardId),
+        waitUntilReady: guard(waitUntilReady, true),
       });
     }
     if (task?.type === "mermaid") {
       return executeMermaidTask(task, {
-        converters,
-        loadBoard,
-        guardMermaid,
+        converters: { parse: guard(converters?.parse), toElements: guard(converters?.toElements) },
+        loadBoard: guard(loadBoard, true),
+        guardMermaid: guard(guardMermaid),
       });
     }
     return Promise.resolve({
@@ -377,7 +421,7 @@ export function installTaskExecutor(deps = {}) {
       const heldBoardIdAtClaim = read(getHeldBoardId, null);
       let claim;
       try {
-        claim = await postJson(apiFetch, "/tasks/claim", {
+        claim = await post("/tasks/claim", {
           pageId,
           cardInstanceId,
           role,
@@ -392,12 +436,14 @@ export function installTaskExecutor(deps = {}) {
       const binding = claim.binding ?? null;
       if (binding) {
         try {
-          await onBinding?.(binding, { role, pageId, cardInstanceId });
+          await bounded(lifetime.signal, requestTimeoutMs,
+            signal => onBinding?.(binding, { role, pageId, cardInstanceId, signal }));
         } catch (error) {
           report("binding", error);
         }
       }
 
+      if (disposed) return;
       const task = claim.task;
       if (!task || typeof task !== "object" || !task.taskId) {
         // A wake that lost the backend's short main-canvas priority window gets
@@ -409,8 +455,14 @@ export function installTaskExecutor(deps = {}) {
 
       let result;
       try {
-        result = await execute(task);
+        result = await bounded(lifetime.signal, executionTimeoutMs, signal => execute(task, signal));
       } catch (error) {
+        if (disposed) return;
+        if (error?.name === "TimeoutError") {
+          // Do not terminalize a hung runner. Lease expiry allows a fresh claim.
+          report("execute", error, { taskId: task.taskId });
+          return;
+        }
         result = {
           ok: false,
           reason: "page-error",
@@ -418,29 +470,40 @@ export function installTaskExecutor(deps = {}) {
         };
       }
 
+      if (disposed) return;
+      const payload = { taskId: task.taskId, lease: task.lease, pageId, cardInstanceId, boardId: task.boardId, result };
       let response = null;
-      try {
-        response = await postJson(apiFetch, "/tasks/finish", {
-          taskId: task.taskId,
-          lease: task.lease,
-          pageId,
-          cardInstanceId,
-          boardId: task.boardId,
-          result,
-        });
-      } catch (error) {
-        report("finish", error, { taskId: task.taskId });
-      }
-
-      if (response) {
+      // Only finish is idempotent for this lease. Never repeat execution on a lost acknowledgement.
+      for (let attempt = 0; attempt < 2 && !disposed; attempt++) {
         try {
-          track?.(result?.ok ? "board:task-finished" : "board:task-failed", {
-            taskId: task.taskId,
-            type: task.type,
-            boardId: task.boardId,
-            reason: result?.reason ?? null,
-          });
-          await onFinished?.({ task, result, response, pageId, cardInstanceId });
+          response = await post("/tasks/finish", payload);
+          if (typeof response.ok !== "boolean") throw new Error("无效任务确认");
+          break;
+        } catch (error) {
+          if (attempt === 0 && error?.name === "TimeoutError") continue;
+          if (error?.status >= 400 && error.status < 500 && error.status !== 408) {
+            response = { ok: false, error: `http-${error.status}`, rejected: true };
+          }
+          report("finish", error, { taskId: task.taskId });
+          break;
+        }
+      }
+      if (disposed) return;
+      const outcome = taskOutcome(result, response);
+      const event = {
+        completed: "board:task-finished", failed: "board:task-failed", expired: "board:task-expired",
+        rejected: "board:task-rejected", unconfirmed: "board:task-unconfirmed",
+      }[outcome.status];
+      try {
+        const tracked = track?.(event, { taskId: task.taskId, type: task.type, boardId: task.boardId, ...outcome });
+        Promise.resolve(tracked).catch(error => report("track", error, { taskId: task.taskId }));
+      } catch (error) {
+        report("track", error, { taskId: task.taskId });
+      }
+      if (!disposed && onFinished) {
+        try {
+          await bounded(lifetime.signal, requestTimeoutMs, signal =>
+            onFinished({ task, result, response, outcome, pageId, cardInstanceId, signal }));
         } catch (error) {
           report("finished", error, { taskId: task.taskId });
         }
@@ -482,6 +545,7 @@ export function installTaskExecutor(deps = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    lifetime.abort();
     rerun = false;
     rerunOpts = null;
     clearWakeRetry();

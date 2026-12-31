@@ -4,7 +4,7 @@
 
 - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
 - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
-- App id `hana-excalidraw` ｜ 版本 `1.4.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+- App id `hana-excalidraw` ｜ 版本 `1.4.14` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
 安装包见仓库 [Releases](<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw/releases>)。
 
@@ -37,7 +37,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 | --- | --- | --- |
 | `board_get` | `boardId` | 读整块画板的图元（紧凑格式）和 `rev`。**任何修改前都必须先读** |
 | `board_write` | `elements`（必填）、`baseRev`（必填）、`boardId`、`appState` | 写完整图元列表（全量替换，不是增量补丁）；`elements` 可传数组或其 JSON 文本。写完自带一次结构自检 |
-| `board_draw_mermaid` | `mermaid`（必填）、`title`、`boardId`、`mode` | 用 Mermaid 画流程图 / 时序图 / 类图 / 状态图 / ER 图 / 甘特图 / 思维导图。省略 `boardId` 默认新建画板，不传 `mode` 为 `append`（另有 `replace`，仅传了 `boardId` 时有效）。有执行页面时直接返回结果；无页面时返回预览卡 + `taskId` |
+| `board_draw_mermaid` | `mermaid`（必填）、`title`、`boardId`、`mode` | 用 Mermaid 画流程图 / 时序图 / 类图 / 状态图 / ER 图 / 甘特图 / 思维导图 / 饼图 / 时间轴。前五类（含 flowchart 的 subgraph）转成可逐个编辑的原生图元；后四类走嵌入 SVG 图片，`files` 可保存 / 导出，但只能整体移动 / 缩放 / 替换（原生解析失败也可能降级，结果带 `details.fallback: "image"`）。省略 `boardId` 默认新建画板，不传 `mode` 为 `append`（另有 `replace`，仅传了 `boardId` 时有效）。有执行页面时直接返回结果；无页面时返回预览卡 + `taskId` |
 
 **自检与预览**
 
@@ -90,7 +90,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 - **内容要点**：
   - 先读再写：任何修改都从 `board_get` 开始，在原有 elements 上改、沿用原 id，再以读到的 rev 作 `baseRev` 调 `board_write`；冲突不覆盖，重读再改。
   - 七种可新建图元：`rectangle` `ellipse` `diamond` `stickynote` `arrow` `line` `text`；`image` / `freedraw` / `frame` 等不能新建，回写时原样带上。
-  - 优先 Mermaid：结构化图用 `board_draw_mermaid`，只有两三个元素的小图才手写坐标。
+  - 优先 Mermaid：结构化图用 `board_draw_mermaid`，只有两三个元素的小图才手写坐标；排版结果不是保证，要按「自检闭环」验收，甘特图、思维导图、饼图、时间轴及解析失败会降为嵌入 SVG 图片。
   - 语义配色与字号：配色按用途固定（入口 / 数据 / 判断 / 错误 / 外部服务 / 处理 / 起点 / 分组），遵循 60-30-10；字号层级 28 / 24 / 20 / 16 / 14；尺寸与间距、连线语义（实线主流程、虚线返回 / 异步）、图式选择（扇出、汇聚、树、环、流水线）。
   - 画完自检：`board_check` 查结构，`board_render` 看排版，不满意再改。
 - 规则放在 skill 而不是只塞进工具签名，是因为模型对 skill 的遵循度高于工具描述。
@@ -188,13 +188,17 @@ npm run validate     # 官方静态校验
 
 左侧导航点进「白板」。打开上次使用且仍存在的画板，否则打开列表第一张；没有画板时显示新建入口。在空白处随手画两笔，等一两秒，看左侧面板的 `rev` 数字往上跳——那就是落盘了。
 
+如果列表显示「暂不可用」，请先解除文件占用或检查读取权限，再点「重新读取」。暂不可用的画板可能显示上一次读取的摘要。旧画板迁移未完成时，重新读取会再试一次。同一 ID 对应的内容有差异时，应用会保留旧记录，避免覆盖当前画板。
+
+如果改名未完成且提示保留文件，请先备份提示中的两个文件，再核对内容。应用会尝试将相关文件名和失败原因记录到应用数据目录的 `rename-recovery/`。在确认内容之前请保留两份文件。
+
 ### 2. 让 Agent 画图
 
 在对话里直接说人话：
 
 | 你说 | 会发生什么 |
 | --- | --- |
-| 「用 Mermaid 画个用户注册流程图」 | Agent 新建一个画板文件，把 Mermaid 文本转成图元写进去，箭头绑定到各个形状 |
+| 「用 Mermaid 画个用户注册流程图」 | Agent 新建一个画板文件，把 Mermaid 文本转成原生图元写进去，箭头绑定到各个形状（甘特图、思维导图、饼图、时间轴会是一张嵌入图片） |
 | 「画个架构图」 | 同上，Agent 会自己选 Mermaid 还是手写坐标 |
 | 「把审批那步挪到登录之后」 | Agent 读当前图 → 改坐标 → 写回，你手绘的部分原样保留 |
 | 「给这张图加一条超时重试的分支」 | Agent 沿用已有元素 id 新增线，笔迹和图层不动 |
@@ -239,7 +243,7 @@ Agent 用的就是上面这些工具。先读：
 
 ### Mermaid 画图
 
-流程图、时序图这类有固定结构的图，写 Mermaid 比让模型手算坐标可靠得多：Mermaid 自己排版，间距、连线走向、箭头吸附、标签绑定都是对的。
+流程图、时序图这类有固定结构的图，写 Mermaid 通常比让模型手算坐标整齐：Mermaid 自己排版，间距和连线走向不用模型算。但结果只是起点，不保证所有语法和布局完美，要按后面「自检闭环」跑 `board_check` / `board_render` 验收，不满意就改 Mermaid 文本重转。
 
 ```
 flowchart TD
@@ -248,9 +252,10 @@ flowchart TD
   B -->|否| D[格式错误]
 ```
 
-两个行为上的约定：
+三个行为上的约定：
 
 - **默认新建一个画板文件，不动你已有的任何文件。** 只有你明确点名（「改一下 xx」「加到 xx 里」）时才会写进那个已有画板。
+- **转换分两条路径。** `flowchart`（含 `subgraph`）、`sequence`、`class`、`ER`、`state` 走原生转换，得到可选中、可绑定的普通图元；`gantt`、`mindmap`、`pie`、`timeline` 走嵌入 SVG 图片，原生解析失败也可能降级成图片。图片保留 `files`，能随画板保存和导出，但不能按框 / 箭头逐个编辑，只能整体移动 / 缩放 / 替换；工具结果的 `details.fallback: "image"` 会标出这种情况。
 - 转换由页面完成（排版需要真实浏览器）：有可执行页面时直接返回结果；没有页面时工具返回预览卡 + `taskId`，卡片加载后自动领取并执行，无需预先开卡或重复提交。已有 pending 按 `taskId` 用 `board_task_status` 查结果，不猜配对、不重发写入。
 
 ### 自检闭环

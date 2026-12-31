@@ -15,7 +15,9 @@ import { registerBoardTools } from "./lib/tools.js";
  * the app process is the only writer (开发记录 D3).
  */
 export default defineApp(async (sdk) => {
-  sdk.routes.register((app) => registerBoardRoutes(app, sdk));
+  // 1.4.9（WB-127）：路由注册是异步的（本地 SDK 等 receipt.ready）。不 await 时工具会赶在路由表
+  // 建好之前注册，路由注册失败也会被吞掉、启动看起来仍然成功。先等路由注册完成再注册工具。
+  await sdk.routes.register((app) => registerBoardRoutes(app, sdk));
   const tools = registerBoardTools(sdk);
   for (const tool of tools) {
     await sdk.tools.register(tool);

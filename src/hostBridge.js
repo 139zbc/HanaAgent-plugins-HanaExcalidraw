@@ -32,9 +32,6 @@ export function onHostReady(fn) {
   return () => listeners.delete(fn);
 }
 
-export function isHostReady() {
-  return hostReady;
-}
 
 /** Handshake with the host. Safe to call more than once. */
 export function connectHost() {

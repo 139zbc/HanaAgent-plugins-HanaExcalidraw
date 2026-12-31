@@ -15,6 +15,7 @@ import {
   subscribeBoardPulse,
   subscribeBoardStatus,
 } from "./boardClient.js";
+import { boardSubtitle, shapeSummary } from "./boardList.js";
 import { connectHost, track } from "./hostBridge.js";
 import { followHostTheme } from "./hostTheme.js";
 import "./theme-fallback.css";
@@ -92,37 +93,6 @@ function bounded(promise, ms, timers) {
 
 /** Just the timer half of `bounded`; the timer is cleared on unmount. */
 const pause = (ms, timers) => bounded(new Promise(() => {}), ms, timers);
-
-const TYPE_LABEL = {
-  rectangle: "框",
-  ellipse: "椭圆",
-  diamond: "判定",
-  arrow: "箭头",
-  line: "线",
-  text: "文字",
-  freedraw: "手绘",
-};
-
-/** At most two kinds in a row's subtitle; the tail was never readable anyway. */
-const MAX_SUBTITLE_TYPES = 2;
-
-function shapeSummary(types = {}) {
-  const keys = Object.keys(types);
-  if (!keys.length) return "空画板";
-  const ranked = keys.sort((a, b) => types[b] - types[a]);
-  const head = ranked.slice(0, MAX_SUBTITLE_TYPES).map((k) => `${TYPE_LABEL[k] || k} ${types[k]}`).join(" · ");
-  const rest = ranked.length - MAX_SUBTITLE_TYPES;
-  return rest > 0 ? `${head} · +${rest}` : head;
-}
-
-function ago(ts) {
-  if (!ts) return "";
-  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (s < 60) return "刚刚";
-  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
-  return `${Math.round(s / 86400)} 天前`;
-}
 
 /* ------------------------------------------------------------------ *
  * The context menu
@@ -362,12 +332,17 @@ function Sidebar() {
 
   /* ---- data ---------------------------------------------------------- */
 
+  const loadSequence = useRef(0);
   const load = useCallback(async () => {
+    const sequence = ++loadSequence.current;
     try {
-      const list = await loadBoardSummary();
+      let warning = "";
+      const list = await loadBoardSummary(value => { warning = value; });
+      if (sequence !== loadSequence.current) return;
       setBoards(list);
-      setListError("");
+      setListError(warning);
     } catch (err) {
+      if (sequence !== loadSequence.current) return;
       // Kept as a line in the panel rather than an empty list: "no boards" and
       // "could not read the boards" look identical otherwise, and only one of
       // them is fixed by creating a board.
@@ -647,7 +622,6 @@ function Sidebar() {
       if (commit && drag.slot !== null) {
         // The slot counts the dragged row itself, so removing it first is what
         // turns "the line is between rows 3 and 4" into "it becomes row 3".
-        const without = boards.filter((b) => b.id !== drag.boardId);
         const to = drag.slot > drag.from ? drag.slot - 1 : drag.slot;
         if (to !== drag.from) {
           void run("排序", async () => {
@@ -657,7 +631,7 @@ function Sidebar() {
         }
       }
     },
-    [boards, run],
+    [run],
   );
 
   const onRowPointerDown = useCallback(
@@ -957,18 +931,13 @@ function Sidebar() {
         return {
           id: b.id,
           title: b.title || b.id,
-          // The host's conversation row runs a second line the way this does
-          // now: who it came from, then when, separated by a middot. `来源 ·
-          // 时间` is the same shape, and it is the line that tells you which of
-          // two same-named boards is the one you were just working on.
-          //
-          // The revision that used to sit here moved into the tooltip. `rev` is
-          // per file and moves only on a scene write, so it reads as activity —
-          // but it is an internal counter, a person cannot compare it across
-          // rows, and it was never more than two characters wide in a column
-          // that now has to fit the timestamp too. The tooltip still carries
-          // it, alongside the shape breakdown.
-          subtitle: `${b.updatedBy === "agent" ? "AI" : "我"} · ${ago(b.updatedAt)}`,
+          // `boardSubtitle` is shared with the preview picker, so a board reads
+          // the same in both lists. `rev` is per file and moves only on a scene
+          // write, so it reads as activity — but it is an internal counter, a
+          // person cannot compare it across rows, and it was never more than two
+          // characters wide in a column that now has to fit the timestamp too.
+          // The tooltip still carries it, alongside the shape breakdown.
+          subtitle: boardSubtitle(b),
           rev: b.rev,
           shapes,
           // No badge. The row already carries three kinds of state — the
@@ -996,7 +965,7 @@ function Sidebar() {
         </div>
       )}
 
-      {listError && <div className="bp-text" data-tone="danger">读取失败：{listError}</div>}
+      {listError && <div className="bp-text" data-tone="danger">{listError} <button type="button" onClick={() => void load()}>重新读取</button></div>}
       {deleteNotice && (
         <div className="bp-text" data-panel-section="board-delete-notice">
           {deleteNotice}
@@ -1054,7 +1023,7 @@ function Sidebar() {
               onKeyDown={onComposerKey} onBlur={submitComposer} />
           </div>
         )}
-        {rows.length === 0 && !composer ? (
+        {rows.length === 0 && !composer && !listError ? (
           <div className="bp-text">还没有画板</div>
         ) : (
           rows.map((row) => composer?.kind === "rename" && composer.boardId === row.id ? (

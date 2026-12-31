@@ -1,0 +1,154 @@
+/*
+ * The preview card's board picker.
+ *
+ * Same language as the Function Panel's list (`sidebar.css`), because it is the
+ * same list of boards seen in a second place: inset rows with a soft hover, a
+ * title over a muted subtitle, and the host's own secondary button for the
+ * actions. Every colour and size is a host token — `theme-fallback.css` is the
+ * floor and the host's injected theme sheet overrides it.
+ *
+ * The list scrolls, the header and the footer do not. `#root` is `height: 100%;
+ * overflow: hidden`, so a screen that grew with its rows used to clip the rest
+ * with no way to reach it; keeping the rows in their own scroll container is
+ * what makes the last board and 「取消」 reachable.
+ */
+
+.pv-screen {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  background: var(--bg, #f8f4ed);
+  color: var(--text, #3b3d3f);
+  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif);
+  font-size: var(--fs-ui, 0.82rem);
+  line-height: 1.45;
+}
+
+.pv-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8, 0.5rem);
+  padding: var(--space-12, 0.75rem) var(--space-12, 0.75rem) var(--space-4, 0.25rem);
+}
+
+.pv-title {
+  font-weight: 600;
+}
+
+.pv-count,
+.pv-hint,
+.pv-text {
+  color: var(--text-muted, #8e9196);
+  font-size: var(--fs-caption, 0.78rem);
+}
+
+.pv-hint,
+.pv-text {
+  margin: 0;
+  padding: 0 var(--space-12, 0.75rem) var(--space-8, 0.5rem);
+}
+
+.pv-text[data-tone="danger"] { color: var(--danger, #8b3a3a); }
+
+.pv-list {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* The same inset the panel gives its rows, so the selected pill and the hover
+     never touch the card edge. */
+  padding: 0 var(--space-4, 0.25rem) var(--space-8, 0.5rem);
+}
+
+.pv-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2, 0.125rem);
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-8, 0.5rem);
+  border: none;
+  border-radius: calc(9px * var(--corner-radius-scale, 1));
+  corner-shape: squircle;
+  background: none;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  /* A long unbroken name wraps instead of forcing the list sideways. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background-color var(--duration-fast, 0.15s) var(--ease-standard, ease);
+}
+
+.pv-row:hover:not(:disabled) { background: var(--overlay-subtle, rgba(0, 0, 0, 0.03)); }
+
+.pv-row[data-selected] { background: var(--accent-light, rgba(83, 125, 150, 0.08)); }
+
+.pv-row[data-selected]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent, #537d96) 13%, transparent);
+}
+
+/* Inset, like the panel's row: the row already has a radius, and an outset ring
+   would cross into the list's own padding. */
+.pv-row:focus-visible {
+  outline: 2px solid var(--accent, #537d96);
+  outline-offset: -2px;
+}
+
+.pv-row:disabled {
+  color: var(--text-light, #6b6f73);
+  cursor: default;
+}
+
+.pv-rowTitle { font-weight: 500; }
+
+.pv-rowSubtitle {
+  color: var(--text-muted, #8e9196);
+  font-size: var(--fs-caption, 0.78rem);
+  line-height: 1.3;
+}
+
+.pv-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8, 0.5rem);
+  padding: var(--space-8, 0.5rem) var(--space-12, 0.75rem) var(--space-12, 0.75rem);
+  border-top: 1px solid var(--border-light, rgba(122, 96, 88, 0.1));
+}
+
+/* The host's secondary button, transcribed from `.bp-action` in sidebar.css. */
+.pv-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+  padding: var(--control-block-padding, 0.3rem) var(--control-inline-padding, 0.8rem);
+  border: 1px solid transparent;
+  border-radius: calc(var(--control-radius, var(--radius-card, 10px)) * var(--corner-radius-scale, 1));
+  corner-shape: squircle;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.03));
+  color: var(--text, #3b3d3f);
+  font-family: inherit;
+  font-size: var(--control-font-size, var(--fs-caption, 0.78rem));
+  line-height: var(--control-line-height, 1);
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s) var(--ease-standard, ease);
+}
+
+.pv-action:hover:not(:disabled) { background: var(--overlay-medium, var(--overlay-light, rgba(0, 0, 0, 0.05))); }
+
+.pv-action:focus-visible {
+  outline: 2px solid var(--accent, #537d96);
+  outline-offset: 2px;
+}
+
+.pv-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

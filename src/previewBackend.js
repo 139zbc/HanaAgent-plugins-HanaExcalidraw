@@ -46,6 +46,7 @@ import {
   normalizePreviewPc,
   previewAliasRecord,
 } from "./previewChoice.js";
+import { bounded } from "./bounded.js";
 import { unwrapStored } from "./storageValue.js";
 
 const INSTANCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -182,53 +183,8 @@ function isBindingConsistent(record, { boardId, source }) {
   return source === "auto" && record.source === "manual";
 }
 
-/**
- * Arm one bounded asynchronous step. Resolves at the first of the step settling
- * or the deadline; a late result/rejection is consumed so it cannot surface as
- * an unhandled rejection. On timeout the AbortController (when available) is
- * signalled, but the promise race itself is what enforces the deadline.
- */
 function runBounded(deadline, start) {
-  return new Promise((resolve, reject) => {
-    const remaining = deadline - Date.now();
-    if (!(remaining > 0)) {
-      reject(deadlineError());
-      return;
-    }
-    let done = false;
-    let controller = null;
-    try {
-      if (typeof AbortController === "function") controller = new AbortController();
-    } catch {
-      controller = null;
-    }
-    let timer = 0;
-    const settle = (settleFn, value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      settleFn(value);
-    };
-    timer = setTimeout(() => {
-      settle(reject, deadlineError());
-      try {
-        controller?.abort?.();
-      } catch {
-        /* abort is best effort */
-      }
-    }, remaining);
-    let pending;
-    try {
-      pending = start({ signal: controller?.signal });
-    } catch (error) {
-      settle(reject, error);
-      return;
-    }
-    Promise.resolve(pending).then(
-      (value) => settle(resolve, value),
-      (error) => settle(reject, error),
-    );
-  });
+  return bounded(null, deadline - Date.now(), start, deadlineError);
 }
 
 /**
@@ -290,31 +246,33 @@ export function createPreviewBackend({ apiFetch, legacyStorage, timeoutMs = DEFA
       init.headers = { "content-type": "application/json" };
       init.body = JSON.stringify(payload);
     }
-    let res;
-    try {
-      res = await runBounded(limit, ({ signal }) => {
-        if (signal) init.signal = signal;
-        return fetchFn(path, init);
-      });
-    } catch (error) {
-      throw transportError(error, `${method} ${path}`);
-    }
-    if (!res || typeof res !== "object") throw invalidResponse("预览后端响应无效");
-    const status = res.status;
-    if (!Number.isSafeInteger(status) || status < 100 || status > 599) {
-      throw invalidResponse("预览后端响应缺少状态码");
-    }
-    let data = null;
-    if (typeof res.json === "function") {
+    return runBounded(limit, async signal => {
+      if (signal) init.signal = signal;
+      let res;
       try {
-        data = await runBounded(limit, () => res.json());
+        res = await fetchFn(path, init);
       } catch (error) {
-        if (error?.code === PREVIEW_BACKEND_CODES.DEADLINE) throw error;
-        if (!isSyntaxError(error)) throw transportError(error, `${method} ${path} body`);
-        data = null;
+        throw transportError(error, `${method} ${path}`);
       }
-    }
-    return { status, ok: status >= 200 && status < 300, data };
+      // An adapter can resolve after the deadline even if it ignored abort.
+      if (signal?.aborted || Date.now() >= limit) throw deadlineError();
+      if (!res || typeof res !== "object") throw invalidResponse("预览后端响应无效");
+      const status = res.status;
+      if (!Number.isSafeInteger(status) || status < 100 || status > 599) {
+        throw invalidResponse("预览后端响应缺少状态码");
+      }
+      let data = null;
+      if (typeof res.json === "function") {
+        try {
+          data = await res.json();
+        } catch (error) {
+          if (error?.code === PREVIEW_BACKEND_CODES.DEADLINE) throw error;
+          if (!isSyntaxError(error)) throw transportError(error, `${method} ${path} body`);
+          data = null;
+        }
+      }
+      return { status, ok: status >= 200 && status < 300, data };
+    });
   }
 
   function requireBindingGetData(data, status) {

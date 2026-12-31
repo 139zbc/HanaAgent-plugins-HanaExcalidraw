@@ -66,8 +66,8 @@ async function request(path, init) {
   return res.json();
 }
 
-export async function loadBoard(boardId = DEFAULT_BOARD_ID) {
-  const data = await request(`/boards/${encodeURIComponent(boardId)}`);
+export async function loadBoard(boardId = DEFAULT_BOARD_ID, signal) {
+  const data = await request(`/boards/${encodeURIComponent(boardId)}`, { signal });
   return interpretPullResponse(data, boardId).board;
 }
 
@@ -107,9 +107,9 @@ export function interpretPullResponse(data, boardId, knownRev) {
  * client-side parse of every element and image. Without `knownRev` (a forced
  * pull) this is an ordinary `GET /boards/:id`.
  */
-export async function loadBoardIfChanged(boardId, knownRev) {
+export async function loadBoardIfChanged(boardId, knownRev, signal) {
   const query = knownRev === undefined || knownRev === null ? "" : `?knownRev=${encodeURIComponent(String(knownRev))}`;
-  return interpretPullResponse(await request(`/boards/${encodeURIComponent(boardId)}${query}`), boardId, knownRev);
+  return interpretPullResponse(await request(`/boards/${encodeURIComponent(boardId)}${query}`, { signal }), boardId, knownRev);
 }
 
 /** Load a board for `initialData`. Must never reject: Excalidraw would sit on its loading state forever. */
@@ -138,7 +138,7 @@ export async function loadBoardScene(boardId = DEFAULT_BOARD_ID, { onError } = {
  * unexpected is what made a swallowed route look like an empty feature list, and
  * an empty list is a plausible-looking answer — it does not look like an error.
  */
-export async function loadBoardSummary() {
+export async function loadBoardSummary(onWarning) {
   const data = await request("/boards/summary");
   if (!Array.isArray(data?.boards)) {
     throw new Error(
@@ -146,6 +146,7 @@ export async function loadBoardSummary() {
         "If a param route such as /boards/:id is registered before it, the static path is shadowed.",
     );
   }
+  onWarning?.(typeof data.warning === "string" ? data.warning : "");
   return data.boards;
 }
 
@@ -218,8 +219,9 @@ export async function moveBoardTo(boardId, to) {
  * cleaned. The backend reads the field, not the caller, so each caller has to say
  * which one it is.
  */
-async function postExport(boardId, payload) {
+async function postExport(boardId, payload, signal) {
   return request(`/boards/${encodeURIComponent(boardId)}/export`, {
+    signal,
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
@@ -239,8 +241,8 @@ async function postExport(boardId, payload) {
  * `{ format, dataUrl, count }` because both call sites — and the tests that pin
  * them — spell it that way.
  */
-export async function uploadExport(boardId, { format, dataUrl, count }) {
-  return postExport(boardId, { format, dataUrl, count, purpose: "render" });
+export async function uploadExport(boardId, { format, dataUrl, count }, signal) {
+  return postExport(boardId, { format, dataUrl, count, purpose: "render" }, signal);
 }
 
 /** Strip the `data:...;base64,` prefix, leaving only the encoded bytes. */

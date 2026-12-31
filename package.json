@@ -1,7 +1,7 @@
 {
   "name": "excalidraw-board",
   "private": true,
-  "version": "1.4.7",
+  "version": "1.4.15",
   "type": "module",
   "description": "把 Excalidraw 嵌进 HanaAgent 的白板：用户直接画，Agent 也能创建和编辑。",
   "scripts": {
@@ -17,6 +17,7 @@
     "@excalidraw/mermaid-to-excalidraw": "2.2.2",
     "@hana/app-sdk": "file:./sdk/hana-app-sdk.tgz",
     "@hana/plugin-sdk": "file:./sdk/hana-plugin-sdk-0.0.0.tgz",
+    "mermaid": "11.17.2",
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },

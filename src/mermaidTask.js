@@ -12,6 +12,32 @@
 /** How far below existing content an appended diagram starts. */
 const APPEND_GAP = 80;
 
+/**
+ * Image resources referenced by the newly produced elements.
+ *
+ * `parse` returns `{ elements, files }` (graphImage-style diagrams carry an SVG
+ * resource); only resources actually referenced by the produced elements are
+ * handed to `save`, so unrelated pool entries never travel with the task.
+ */
+function referencedFiles(elements, rawFiles) {
+  const files = {};
+  if (!rawFiles || typeof rawFiles !== "object" || Array.isArray(rawFiles)) return files;
+  for (const el of elements) {
+    if (el?.type !== "image" || typeof el.fileId !== "string") continue;
+    if (Object.hasOwn(files, el.fileId)) continue;
+    if (!Object.hasOwn(rawFiles, el.fileId)) continue;
+    const file = rawFiles[el.fileId];
+    if (!file || typeof file !== "object" || Array.isArray(file)) continue;
+    Object.defineProperty(files, el.fileId, {
+      value: file,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return files;
+}
+
 /** Bounds of the live elements, or null when there are none. */
 function sceneBounds(elements) {
   const live = elements.filter((e) => !e.isDeleted);
@@ -51,7 +77,8 @@ export async function runMermaidConversion({ boardId, mermaid, mode = "append", 
     throw new Error("runMermaidConversion needs `load` and `save`");
   }
   const { parse, toElements } = converters;
-  const { elements: skeletons } = await parse(mermaid);
+  const parsed = await parse(mermaid);
+  const skeletons = parsed?.elements;
   if (!Array.isArray(skeletons) || !skeletons.length) {
     return { ok: false, reason: "empty-diagram", error: "Mermaid 没有产出任何图元" };
   }
@@ -75,8 +102,9 @@ export async function runMermaidConversion({ boardId, mermaid, mode = "append", 
     elements = [...existing, ...translate(produced, dx, dy)];
   }
 
+  const files = referencedFiles(produced, parsed?.files);
   const saved = await save(
-    { elements, appState: board.scene?.appState ?? {} },
+    { elements, appState: board.scene?.appState ?? {}, files },
     boardId,
     "agent",
     board.rev,

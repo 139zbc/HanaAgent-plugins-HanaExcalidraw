@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { hana } from "@hana/plugin-sdk";
-import { parseMermaidToExcalidraw } from "@excalidraw/mermaid-to-excalidraw";
+import { parseMermaidToExcalidraw } from "./mermaidAdapter.js";
 import { convertToExcalidrawElements } from "@excalidraw/excalidraw";
 import ExcalidrawBoard from "./ExcalidrawBoard.jsx";
 import { loadBoard, loadBoardSummary, uploadExport } from "./boardClient.js";
@@ -9,12 +9,9 @@ import {
   cardInstanceIdFromContext,
   isSafePreviewBoardId,
   previewBoardIdFromQuery,
-  previewChoiceKey,
   previewPcFromQuery,
   previewRememberPlan,
   resolvePcScopedStart,
-  resolvePreviewChoice,
-  resolvePreviewStart,
   waitForCardInstanceId,
   watchCardInstanceId,
 } from "./previewChoice.js";
@@ -23,6 +20,13 @@ import { createViewStateKeeper } from "./viewStateBridge.js";
 import { renderScenePng, waitForDocumentFonts } from "./exportRender.js";
 import { createPreviewAliasIndex, createPreviewPersistence, previewWarningKind } from "./previewPersistence.js";
 import { createPreviewBackend } from "./previewBackend.js";
+import {
+  PreviewPickerError,
+  PreviewPickerScreen,
+  SwitchBoardButton,
+  previewPickerHint,
+} from "./previewPicker.jsx";
+import { resolveLegacyStart, resolvePcStart, safeStoredChoice, viewStateBoardOf } from "./previewStartup.js";
 
 const CONTEXT_WAIT_MS = 1500;
 const VIEW_STATE_WAIT_MS = 1000;
@@ -163,28 +167,6 @@ const PLATE_STYLE = {
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
   pointerEvents: "none",
-  opacity: 0.9,
-};
-
-/**
- * 1.4.6: a small "换板" entry that is on screen whenever a board is displayed —
- * including the deleted-original-board and load-error states (its z-index sits
- * above those overlays). It is a corner button, not a bar: the canvas keeps
- * every other pixel, and the button is the only interactive thing this overlay
- * adds. The picker it opens can be cancelled to return to this board untouched.
- */
-const SWITCH_BUTTON_STYLE = {
-  position: "absolute",
-  top: 10,
-  right: 10,
-  zIndex: 8,
-  padding: "2px 8px",
-  borderRadius: 6,
-  border: "1px solid var(--border, #cbd5e1)",
-  background: "var(--bg-card, #ffffff)",
-  color: "var(--text, #1e293b)",
-  font: "500 12px/1.6 var(--font-ui, system-ui, -apple-system, sans-serif)",
-  cursor: "pointer",
   opacity: 0.9,
 };
 
@@ -342,13 +324,7 @@ async function main() {
     return reactRoot.render(
       <>
         {title ? <span style={PLATE_STYLE}>{title}</span> : null}
-        <button
-          type="button"
-          style={SWITCH_BUTTON_STYLE}
-          title="换一块画板"
-          aria-label="换板"
-          onClick={() => { void showPicker(); }}
-        >换板</button>
+        <SwitchBoardButton onSwitch={() => { void showPicker(); }} />
         <ExcalidrawBoard key={id} boardId={id} readOnly />
         {copy ? (
           <div role="status" style={WARNING_STYLE}>
@@ -381,10 +357,10 @@ async function main() {
    * Preview render tasks always read the saved board (read-only preview), and
    * deliver through the same export route as the board page.
    */
-  const resolvePreviewScene = async (want) => {
+  const resolvePreviewScene = async (want, signal) => {
     const id = want || currentBoardId;
     if (!id) return { ok: false, reason: "missing", error: "没有指定要渲染哪一块画板。" };
-    const board = await loadBoard(id);
+    const board = await loadBoard(id, signal);
     if (!board) return { ok: false, reason: "missing", error: `画板「${id}」不存在。` };
     const scene = board.scene ?? {};
     return {
@@ -433,7 +409,7 @@ async function main() {
     subscribeWake: (cb) => subscribeTaskWake(hana, cb),
     resolveScene: resolvePreviewScene,
     exportPng: (elements, appState, scale, files) => renderScenePng(elements, appState, scale, files),
-    deliver: ({ boardId, format, dataUrl }) => uploadExport(boardId, { format, dataUrl }),
+    deliver: ({ boardId, format, dataUrl }, signal) => uploadExport(boardId, { format, dataUrl }, signal),
     waitUntilReady: waitForDocumentFonts,
     converters: { parse: parseMermaidToExcalidraw, toElements: convertToExcalidrawElements },
     loadBoard,
@@ -441,7 +417,9 @@ async function main() {
     log: console,
   });
 
-  function cleanup() {
+  function cleanup(event) {
+    if (event?.persisted) return;
+    window.removeEventListener("pagehide", cleanup);
     disposed = true;
     stopLateWatch?.();
     stopLateWatch = null;
@@ -450,7 +428,7 @@ async function main() {
     disposeExecutor?.();
     viewStateKeeper.dispose();
   }
-  window.addEventListener("pagehide", cleanup, { once: true });
+  window.addEventListener("pagehide", cleanup);
 
   /**
    * Fire a busy follow-up once the write that held the channel has settled:
@@ -684,6 +662,10 @@ async function main() {
    * while the picker is open is refused instead of hijacking the card. Opened at
    * startup (nothing displayed yet) it still lets a binding for a new card
    * through, exactly as before.
+   *
+   * The screen itself (styles, rows, cancel / retry) is previewPicker.jsx; the
+   * page keeps the state and the guards: a row click is only a hand pick when
+   * this picker is still the one on screen.
    */
   async function showPicker() {
     if (disposed) return;
@@ -691,38 +673,40 @@ async function main() {
     pickerOpen = true;
     pickerSerial += 1;
     const serial = pickerSerial;
+    const pickBoard = (board) => {
+      if (!pickerOpen || pickerSerial !== serial) return;
+      // An explicit hand pick: the only thing allowed to override a
+      // durable manual record or to be backfilled as manual later.
+      pickSerial += 1;
+      manualPicked = true;
+      // An unconfirmed write only adds the warning strip; the picker stays
+      // a fallback you can reopen from there.
+      selectBoard(board.id, { source: "manual", manual: true, remember: true });
+    };
     try {
-      const boards = await loadBoardSummary();
+      let warning = "";
+      const boards = await loadBoardSummary(value => { warning = value; });
       // A board chosen (or another picker shown) while the list was loading wins.
       if (disposed || !pickerOpen || pickerSerial !== serial) return;
-      const hint = (pcScoped || previewChoiceKey(instanceId))
-        ? "选择这张预览卡要展示的画板。选一次就记在这张卡上，重开这张卡后还是这一张。"
-        : "选择这张预览卡要展示的画板。这张卡没有稳定的实例编号，选择只能留在本次运行里。";
-      reactRoot.render(<div style={{ padding: 24, fontFamily: "sans-serif" }}>
-        <p>{hint}</p>
-        {boards.map((board) => <button key={board.id} style={{ display: "block", margin: "8px 0" }}
-          onClick={() => {
-            if (!pickerOpen || pickerSerial !== serial) return;
-            // An explicit hand pick: the only thing allowed to override a
-            // durable manual record or to be backfilled as manual later.
-            pickSerial += 1;
-            manualPicked = true;
-            // An unconfirmed write only adds the warning strip; the picker stays
-            // a fallback you can reopen from there.
-            selectBoard(board.id, { source: "manual", manual: true, remember: true });
-          }}>{board.title}</button>)}
-        {!boards.length && <p>还没有可预览的画板。</p>}
-        {returning && <button type="button" style={{ marginTop: 12 }}
-          onClick={() => cancelPicker(serial)}>取消</button>}
-      </div>);
+      reactRoot.render(<PreviewPickerScreen
+        boards={boards}
+        warning={warning}
+        returning={returning}
+        serial={serial}
+        hint={previewPickerHint({ pcScoped, instanceId })}
+        currentBoardId={mounted ? currentBoardId : null}
+        cancelPicker={cancelPicker}
+        onPick={pickBoard}
+        onRetry={() => { void showPicker(); }}
+      />);
     } catch (err) {
       if (disposed || !pickerOpen || pickerSerial !== serial) return;
-      reactRoot.render(<div style={{ padding: 24 }}>
-        <p>画板列表读取失败。</p>
-        <button onClick={() => { void showPicker(); }}>重试</button>
-        {returning && <button type="button" style={{ marginLeft: 8 }}
-          onClick={() => cancelPicker(serial)}>取消</button>}
-      </div>);
+      reactRoot.render(<PreviewPickerError
+        returning={returning}
+        serial={serial}
+        cancelPicker={cancelPicker}
+        onRetry={() => { void showPicker(); }}
+      />);
     }
   }
 
@@ -872,8 +856,7 @@ async function main() {
       if (manualPicked && mounted && currentBoardId) persistChoice(currentBoardId, "manual");
       return;
     }
-    const storedRaw = resolvePreviewChoice({ storageRaw: read.storageRaw });
-    const stored = storedRaw && isSafePreviewBoardId(storedRaw.boardId) ? storedRaw : null;
+    const stored = safeStoredChoice(read.storageRaw);
     if (stored && stored.source === "manual") {
       if (manualPicked && mounted && currentBoardId) {
         // A hand pick was already made in this session: keep it and save it to
@@ -906,7 +889,6 @@ async function main() {
     reason: "unavailable",
     error: String(err?.message || err),
   }));
-  const viewStateBoardOf = (viewStart) => (viewStart?.ok ? viewStart.boardId : null);
 
   let chosen = null;
   // 1.4.7: a safe `?board=` route is shown as soon as the page boots. The
@@ -922,15 +904,7 @@ async function main() {
     // board: the pc key is already known, so read it immediately (bounded).
     const read = await persistence.readChoiceState();
     if (!read.ok) readUnknown = true;
-    chosen = resolvePcScopedStart({ storageRaw: read.storageRaw, queryBoardId: routeBoardId });
-    if (!chosen) {
-      const viewStart = await viewStartPromise;
-      chosen = resolvePcScopedStart({
-        storageRaw: read.storageRaw,
-        queryBoardId: routeBoardId,
-        viewStateBoardId: viewStateBoardOf(viewStart),
-      });
-    }
+    chosen = await resolvePcStart(resolvePcScopedStart, { storageRaw: read.storageRaw, queryBoardId: routeBoardId }, viewStartPromise);
   } else {
     instanceId = await instanceWait;
     if (instanceId) persistence.rebind({ instanceId });
@@ -955,25 +929,11 @@ async function main() {
       persistence.rebind({ pc: alias.pc });
       const read = await persistence.readChoiceState();
       if (!read.ok) readUnknown = true;
-      chosen = resolvePcScopedStart({ storageRaw: read.storageRaw, aliasBoardId: alias.boardId });
-      if (!chosen) {
-        const viewStart = await viewStartPromise;
-        chosen = resolvePcScopedStart({
-          storageRaw: read.storageRaw,
-          aliasBoardId: alias.boardId,
-          viewStateBoardId: viewStateBoardOf(viewStart),
-        });
-      }
+      chosen = await resolvePcStart(resolvePcScopedStart, { storageRaw: read.storageRaw, aliasBoardId: alias.boardId }, viewStartPromise);
     } else {
       const read = await persistence.readChoiceState();
       if (!read.ok) readUnknown = true;
-      const viewStart = await viewStartPromise;
-      chosen = resolvePreviewStart({
-        stateRaw: read.stateRaw,
-        storageRaw: read.storageRaw,
-        queryBoardId: routeBoardId,
-        viewStateBoardId: viewStateBoardOf(viewStart),
-      });
+      chosen = await resolveLegacyStart({ stateRaw: read.stateRaw, storageRaw: read.storageRaw, queryBoardId: routeBoardId }, viewStartPromise);
     }
   }
 

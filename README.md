@@ -367,23 +367,7 @@ board_draw_mermaid  →  board_check（便宜：结构对不对）  →  board_r
 
 `ui/`、`node_modules/`、`sdk/` 都不入版本库（见 `.gitignore`）；`sdk/` 由 `npm install` 的 `preinstall` 取回，打包时随 `assets/`、`lib/`、`skills/`、`ui/` 和根部四文件一起进包。
 
-## 验证
-
-当前 `1.4.2` 的验证结果：
-
-| 检查 | 结果 |
-| --- | --- |
-| `node --check`（`index.js`、`lib/*.js`、`src/*.js`，31 个文件） | 全部通过，0 失败 |
-| `node --test --test-isolation=none ../tests/tasks-141.test.mjs` | 42 项通过 |
-| `npm run build`（Vite 7.3.6） | 通过，2553 个模块，约 13.5 s，产物在 `ui/` |
-| 官方 `validate-app.mjs` 静态校验 | 0 错误、1 警告（既有 `DYNAMIC_DEPENDENCIES_NOT_PROVEN`） |
-| 官方 `validate-app.mjs` 对归档包校验 | 0 错误、1 警告（同上） |
-| 官方打包器（发布者 `139zbc`） | 输出 893 个文件、`20,928,616` 字节；逐文件与暂存源一致，包内只有 `index.js` / `LICENSE` / `manifest.json` / `package.json` 与 `assets/`、`lib/`、`sdk/`、`skills/`、`ui/` |
-| 官方 `--smoke` | 后端 `loaded`，Windows Electron UI 退出 `-1`，**未通过** |
-
-验收边界：核心链路已实机验证；分离窗口后原卡只剩标题栏（WB-002）在验收中未复现，属观察结论、不是已确认修复；多窗口同板、草稿跨会话、DPI 与输入法等边界场景仍待测。
-
-开发期环境变量与排障：
+## 开发期环境变量与排障
 
 | 项 | 说明 |
 | --- | --- |

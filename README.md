@@ -4,7 +4,7 @@
 
 - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
 - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
-- App id `hana-excalidraw` ｜ 版本 `1.4.14` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+- App id `hana-excalidraw` ｜ 版本 `1.5.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
 安装包见仓库 [Releases](<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw/releases>)。
 
@@ -20,7 +20,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 ## 工具
 
-共 11 个工具，名称与参数以 `lib/tools.js` 为准，分三组。
+共 12 个工具，名称与参数以 `lib/tools.js` 和 `lib/patchProtocol.js` 为准，分三组。
 
 **画板与文件**
 
@@ -35,7 +35,8 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
-| `board_get` | `boardId` | 读整块画板的图元（紧凑格式）和 `rev`。**任何修改前都必须先读** |
+| `board_get` | `boardId`、可选 `ids`、可选 `query` 或 `scope` | `ids`、`query`、`scope` 互斥。分页查询传首屏 `query.expectedRev`，版本变化从第一页重查。`scope:{kind:"group"或"frame",id}` 读取成员、范围及阻断原因，仅用于整体移动。读整板或指定图元及 `rev`。局部读取返回 `readToken`，禁止将局部列表用于全量写入。`query` 按文字或类型查找目标，只回摘要（`id`、`t`、`text`、位置尺寸、`total`、`nextOffset`），不带 `readToken`：它是候选列表，改前仍要按 `ids` 读一次 |
+| `board_patch` | 必填 `boardId`、`baseRev`、`ops` | 按序提交 add、update、remove、move、resize、reorder、bind。另支持独立的 `translate`：先 `board_get(scope)`，再以 `{op:"translate",scope:{kind:"group",id:"g"},dx:240,dy:0}` 单独预演，确认范围后用同一版本和预演凭据提交。位移是相对值，结果不明先回读，不能盲目重发。`dryRun` 预演后带回 `previewToken`。默认严格校验，只有局部读取后的 update 可用 `mergeMode: "safe"` 和 `readToken` 申请无冲突合并。`showPreview: true` 时，成功落盘且确有变化会附一张只读预览卡，卡上可定位本次改动 |
 | `board_write` | `elements`（必填）、`baseRev`（必填）、`boardId`、`appState` | 写完整图元列表（全量替换，不是增量补丁）；`elements` 可传数组或其 JSON 文本。写完自带一次结构自检 |
 | `board_draw_mermaid` | `mermaid`（必填）、`title`、`boardId`、`mode` | 用 Mermaid 画流程图 / 时序图 / 类图 / 状态图 / ER 图 / 甘特图 / 思维导图 / 饼图 / 时间轴。前五类（含 flowchart 的 subgraph）转成可逐个编辑的原生图元；后四类走嵌入 SVG 图片，`files` 可保存 / 导出，但只能整体移动 / 缩放 / 替换（原生解析失败也可能降级，结果带 `details.fallback: "image"`）。省略 `boardId` 默认新建画板，不传 `mode` 为 `append`（另有 `replace`，仅传了 `boardId` 时有效）。有执行页面时直接返回结果；无页面时返回预览卡 + `taskId` |
 
@@ -88,7 +89,7 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 - **触发时机**：用户要求画流程图、架构图、时序图、思维导图、泳道图；或要求改图（「把图里 X 挪到 Y 之后」「给这个图加一个节点」）；或需要解释三个以上互相交互的部件。
 - **内容要点**：
-  - 先读再写：任何修改都从 `board_get` 开始，在原有 elements 上改、沿用原 id，再以读到的 rev 作 `baseRev` 调 `board_write`；冲突不覆盖，重读再改。
+  - 先读再写：任何修改都从 `board_get` 开始，局部操作用 `board_patch`，整板写入用 `board_write`，均沿用原 id 和读到的版本；冲突不覆盖，重读再改。
   - 七种可新建图元：`rectangle` `ellipse` `diamond` `stickynote` `arrow` `line` `text`；`image` / `freedraw` / `frame` 等不能新建，回写时原样带上。
   - 优先 Mermaid：结构化图用 `board_draw_mermaid`，只有两三个元素的小图才手写坐标；排版结果不是保证，要按「自检闭环」验收，甘特图、思维导图、饼图、时间轴及解析失败会降为嵌入 SVG 图片。
   - 语义配色与字号：配色按用途固定（入口 / 数据 / 判断 / 错误 / 外部服务 / 处理 / 起点 / 分组），遵循 60-30-10；字号层级 28 / 24 / 20 / 16 / 14；尺寸与间距、连线语义（实线主流程、虚线返回 / 异步）、图式选择（扇出、汇聚、树、环、流水线）。
@@ -97,21 +98,22 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 ## 权限
 
-清单 `manifest.json` 声明三项能力，安装或重载时宿主会请求确认：
+清单 `manifest.json` 声明四项能力，安装或重载时宿主会请求确认：
 
 | 能力 | 用途 | 不授权会怎样 |
 | --- | --- | --- |
-| `app/tools.expose-to-model` | 让模型能看到并调用上面那 11 个工具 | Agent 完全无法读写画板，只剩手动画布 |
+| `app/tools.expose-to-model` | 让模型能看到并调用以上 12 个工具 | Agent 完全无法读写画板，只剩手动画布 |
 | `app/resources.write` | 导出时由宿主弹窗让你选保存位置 | 导出只能退回写入应用目录 |
 | `app/process.spawn` | 侧栏条目菜单「打开文件所在位置」调用系统文件管理器（`explorer.exe` / `open` / `xdg-open`）打开画板所在目录 | 菜单提示没能打开，并给出画板文件路径与链接 |
+| `app/agents.read` | 读取 Agent 显示名称用于画板署名 | 未授权显示 AI |
 
-三项都在设置的「安全」页「应用能力」面板里，一应用一行，默认关闭，需要手动打开。少任何一项，对应功能会被宿主拒绝或降级，不会假装成功。
+四项都在设置的「安全」页「应用能力」面板里，一应用一行，默认关闭，需要手动打开。少任何一项，对应功能会被宿主拒绝或降级，不会假装成功。
 
 ## 在 HanaAgent 里启用
 
 1. 在 App Manager 里安装（导入安装包或指向本目录），通过审核后确认实际安装结果与权限清单。
 2. 打开设置 →「安全」→「应用能力」，为 `hana-excalidraw` 打开三项能力：`app/tools.expose-to-model`、`app/resources.write`、`app/process.spawn`。
-3. 在目标 Agent 的启用列表里勾选本 App；不勾选时该 Agent 不加载这 11 个工具。
+3. 在目标 Agent 的启用列表里勾选本 App；不勾选时该 Agent 不加载这 12 个工具。
 4. 需要刷新界面或改过插件文件后，通过 App Manager 显式重载，并重新打开卡片页面（宿主没有热重载）。
 
 ### 安装与构建
@@ -139,7 +141,7 @@ npm run validate     # 官方静态校验
 - 也可以用 `npm ci`：已独立对官方源验证通过，但要求本机 `sdk/` 里的两个 `.tgz`（当前为 `@hana/app-sdk` 1.6.83-beta、`@hana/plugin-sdk` 0.0.0）与 `package-lock.json` 记录的版本和完整性哈希一致，不一致会直接失败。
 - 构建产物必须落在 `ui/`，宿主从 `/api/apps/hana-excalidraw/ui` 这个静态基址加载资源。
 - **`node_modules/` 不进打包产物**（v1.2.3 起）。运行期 SDK 由 `index.js` 从 `./sdk/app-contract/server-client.js` 解析，`node_modules` 退化为纯构建缓存。打包器不提供排除选项，所以打包要先 `robocopy` 到暂存目录（目录名必须字面等于 app id）并排除 `node_modules` 与 `.git`，别把源码根的临时件（如误生成的零字节文件）带进去，再对暂存目录打包。
-- 入口 html（`board.html` / `preview.html` / `sidebar.html` / `standalone.html`）必须放在**插件根目录**，不能进子目录，否则 manifest 里的 `route` 会指空。
+- 入口 html（`board.html` / `preview.html` / `sidebar.html` / `standalone.html`）必须放在**插件根目录**，不能进子目录，否则 manifest 里的 `route` 会指空。`standalone.html` 目前没有清单声明指向它：白板是 `realization: "page"` 的整页主卡，而宿主规定拆窗只适用于普通卡，所以 1.5.1 起不再声明 `detached`；文件与构建入口保留备用。
 - 校验脚本走宿主 app 工具链（`%HANA_APP_TOOLS_ROOT%\scripts\validate-app.mjs`）。
 
 安装位置：

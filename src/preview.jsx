@@ -27,6 +27,8 @@ import {
   previewPickerHint,
 } from "./previewPicker.jsx";
 import { resolveLegacyStart, resolvePcStart, safeStoredChoice, viewStateBoardOf } from "./previewStartup.js";
+import { bounded } from "./bounded.js";
+import { evaluateFocusOwnership } from "./changeFocus.js";
 
 const CONTEXT_WAIT_MS = 1500;
 const VIEW_STATE_WAIT_MS = 1000;
@@ -229,6 +231,26 @@ async function main() {
   // Strict: one `pc` value, exactly 32 lowercase hex. Anything else is absent.
   const routePc = previewPcFromQuery(search);
 
+  /**
+   * The change this card was created for (1.5.1, ownership-checked in 1.5.2).
+   *
+   * Read from the card's own `pc` record (route `?pc=`, or the `pc` recovered
+   * from the instance alias when the host stripped the query). The record is
+   * not enough on its own: before the strip is offered, the card also checks
+   * that its own `pc` is known, that its durable binding record answers and
+   * agrees with the record's board, and that the board loaded here is that
+   * same board. Unknown or mismatched identity only disables locating — the
+   * board keeps rendering normally. The reads are bounded like every other
+   * read on this page so a stuck bridge can never hold the card.
+   */
+  let changeFocus = null;
+  /** The pc this card's focus record was read for (route or alias-recovered). */
+  let focusPc = routePc;
+  let focusBinding = null;
+  let focusBindingState = "unknown";
+  let focusSerial = 0;
+  let focusDenyReason = null;
+
   let currentBoardId = null;
   let mounted = false;
   let manualChosen = false;
@@ -325,7 +347,7 @@ async function main() {
       <>
         {title ? <span style={PLATE_STYLE}>{title}</span> : null}
         <SwitchBoardButton onSwitch={() => { void showPicker(); }} />
-        <ExcalidrawBoard key={id} boardId={id} readOnly />
+        <ExcalidrawBoard key={id} boardId={id} readOnly focusRecord={focusRecordFor(id)} verifyFocus={verifyFocus} />
         {copy ? (
           <div role="status" style={WARNING_STYLE}>
             <span>{copy.text}</span>
@@ -352,6 +374,129 @@ async function main() {
       </>,
     );
   };
+
+  /**
+   * The focus record this board may show, or null when ownership is unknown or
+   * inconsistent. Fail-closed: only the locate strip is affected.
+   */
+  function focusRecordFor(boardId) {
+    if (!changeFocus) return null;
+    const verdict = evaluateFocusOwnership({
+      record: changeFocus,
+      pc: persistence.pc,
+      recordPc: focusPc,
+      bindingState: focusBindingState,
+      binding: focusBinding,
+      boardOnCard: boardId,
+    });
+    if (!verdict.allowed) {
+      if (verdict.reason !== "no-record" && verdict.reason !== focusDenyReason) {
+        focusDenyReason = verdict.reason;
+        console.warn("[excalidraw] preview locate disabled:", verdict.reason);
+      }
+      return null;
+    }
+    focusDenyReason = null;
+    return changeFocus;
+  }
+
+  // The binding may have been changed by a different instance since mount.
+  async function verifyFocus(record) {
+    if (disposed || pickerOpen || !record || record !== changeFocus) return false;
+    await refreshFocusBinding();
+    return !disposed && !pickerOpen && record === focusRecordFor(currentBoardId);
+  }
+
+  function renderFocusIfMounted() {
+    if (disposed || !mounted || !currentBoardId || pickerOpen) return;
+    renderBoard(currentBoardId, currentTitle, warning);
+  }
+
+  /** Read both the focus record and the card's own binding record, bounded. */
+  function readFocusPayload(pc) {
+    const get = (path) => bounded(null, 2500, () => hana.api.fetch(path));
+    const focus = get(`/preview-focus/${encodeURIComponent(pc)}`)
+      .then(async (res) => {
+        const data = res?.ok ? await res.json().catch(() => null) : null;
+        return data?.ok === true && data.record ? data.record : null;
+      })
+      .catch((err) => {
+        console.warn("[excalidraw] preview change focus unavailable:", err?.message || err);
+        return null;
+      });
+    const binding = get(`/preview-bindings/pc/${encodeURIComponent(pc)}`)
+      .then(async (res) => {
+        const data = res?.ok ? await res.json().catch(() => null) : null;
+        if (data?.ok !== true) return { state: "unknown", record: null };
+        return { state: "ok", record: data.record ?? null };
+      })
+      .catch((err) => {
+        console.warn("[excalidraw] preview binding check unavailable:", err?.message || err);
+        return { state: "unknown", record: null };
+      });
+    return Promise.all([focus, binding]).then(([record, bindingResult]) => ({
+      record,
+      bindingState: bindingResult.state,
+      binding: bindingResult.record,
+    }));
+  }
+
+  /**
+   * Read the focus record for this card's `pc`. Used for the route `pc` and
+   * after the instance alias recovers the `pc` on a stripped reopen.
+   */
+  async function adoptFocusFor(pc) {
+    if (!pc) return;
+    if (focusPc === pc && changeFocus) return;
+    const serial = ++focusSerial;
+    focusPc = pc;
+    changeFocus = null;
+    focusBinding = null;
+    focusBindingState = "unknown";
+    focusDenyReason = null;
+    renderFocusIfMounted();
+    const loaded = await readFocusPayload(pc);
+    if (disposed || serial !== focusSerial || focusPc !== pc) return;
+    if (persistence.pc !== pc) return;
+    changeFocus = loaded.record;
+    focusBinding = loaded.binding;
+    focusBindingState = loaded.bindingState;
+    renderFocusIfMounted();
+  }
+
+  /**
+   * Re-read the binding after this card's board changed (a pick or a confirmed
+   * choice). A binding that later names another board disables locating again;
+   * a binding read that fails is unknown, not "absent".
+   */
+  function refreshFocusBinding() {
+    const pc = focusPc;
+    if (disposed || !pc || !changeFocus) return Promise.resolve();
+    const serial = ++focusSerial;
+    focusBindingState = "unknown";
+    return bounded(null, 2500, () => hana.api.fetch(`/preview-bindings/pc/${encodeURIComponent(pc)}`))
+      .then(async (res) => {
+        const data = res?.ok ? await res.json().catch(() => null) : null;
+        if (disposed || focusPc !== pc || serial !== focusSerial) return;
+        if (data?.ok !== true) {
+          focusBindingState = "unknown";
+          focusBinding = null;
+        } else {
+          focusBindingState = "ok";
+          focusBinding = data.record ?? null;
+        }
+        renderFocusIfMounted();
+      })
+      .catch((err) => {
+        console.warn("[excalidraw] preview binding check unavailable:", err?.message || err);
+        if (disposed || focusPc !== pc || serial !== focusSerial) return;
+        focusBindingState = "unknown";
+        focusBinding = null;
+        renderFocusIfMounted();
+      });
+  }
+
+  void adoptFocusFor(routePc);
 
   /**
    * Preview render tasks always read the saved board (read-only preview), and
@@ -479,6 +624,9 @@ async function main() {
       console.warn("[excalidraw] preview choice was not confirmed:", why);
     }
     if (!pickerOpen) renderBoard(result.boardId, currentTitle, warning);
+    // The confirmed choice may have moved this card's binding record; re-check
+    // so a matching board can restore the locate action and a mismatch keeps it off.
+    if (confirmed) void refreshFocusBinding();
     // The channel freed between this busy call being sent and its answer: the
     // busy strip is already on screen, so try the choice again right away.
     if (warning?.kind === "busy" && latest.settleMark !== settleSerial) followUpBusy();
@@ -597,6 +745,7 @@ async function main() {
       pcScoped = true;
       originalRouteBoardId = state.alias.boardId;
       persistence.rebind({ pc: state.alias.pc });
+      void adoptFocusFor(state.alias.pc);
       if (mounted && currentBoardId && manualPicked) persistChoice(currentBoardId, "manual");
       else if (mounted && currentBoardId && !pickerOpen) {
         // Nothing to mirror under this path: end the pending strip with a real
@@ -634,6 +783,8 @@ async function main() {
     viewSerial += 1;
     const serial = viewSerial;
     renderBoard(boardId, null, null);
+    // A new board on this card: the binding may name another board now.
+    if (changeFocus) void refreshFocusBinding();
     void titleOf(boardId).then((title) => {
       if (disposed || !mounted || viewSerial !== serial || currentBoardId !== boardId) return;
       currentTitle = title;
@@ -796,9 +947,11 @@ async function main() {
         // whether it was clicked before the late id arrived or while the alias
         // read was in flight. Keep it on screen and mirror it once to the pc
         // key (a different key → a fresh channel, never reported busy).
+        void adoptFocusFor(alias.pc);
         persistChoice(currentBoardId, "manual");
         return;
       }
+      void adoptFocusFor(alias.pc);
       if (pickSerial !== pickedAt) return;
       const pickedAtPc = pickSerial;
       const read = await persistence.readChoiceState();
@@ -927,6 +1080,7 @@ async function main() {
       pcScoped = true;
       originalRouteBoardId = alias.boardId;
       persistence.rebind({ pc: alias.pc });
+      void adoptFocusFor(alias.pc);
       const read = await persistence.readChoiceState();
       if (!read.ok) readUnknown = true;
       chosen = await resolvePcStart(resolvePcScopedStart, { storageRaw: read.storageRaw, aliasBoardId: alias.boardId }, viewStartPromise);
@@ -1018,6 +1172,9 @@ async function main() {
     }
   }
   if (!mounted) await showPicker();
+
+  // The focus record is read by `adoptFocusFor` (route pc, or alias-recovered
+  // pc) and re-renders whenever ownership checks pass; nothing is awaited here.
 }
 
 main();

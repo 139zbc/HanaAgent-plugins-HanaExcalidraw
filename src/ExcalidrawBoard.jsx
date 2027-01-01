@@ -45,11 +45,15 @@ import { installTaskExecutor, subscribeTaskWake, waitForTaskBoardReady } from ".
 import { followHostTheme, resolveAppearance, syncHostThemeAttribute } from "./hostTheme.js";
 import { hana } from "@hana/plugin-sdk";
 import { createBoardSession, canTakeRemote } from "./boardSession.js";
+import { createRemoteGate, editing } from "./remoteGate.js";
+import { applyBoardHistory } from "./boardHistory.js";
+import { resolveFocusTargets, describeFocus } from "./changeFocus.js";
 import { createDraftStore } from "./draftStore.js";
 import { classifySaveFailure } from "./saveFailure.js";
 import { useBoardExport } from "./boardExport.js";
 import { useBoardZoom } from "./boardZoom.js";
 import { BoardZoomControls } from "./boardZoomControls.jsx";
+import { ChangeFocusBar } from "./changeFocusBar.jsx";
 
 /**
  * The whiteboard surface.
@@ -141,7 +145,7 @@ function describeLoadError(err) {
   return raw.length > 400 ? `${raw.slice(0, 400)}…` : raw;
 }
 
-export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly = false }) {
+export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly = false, focusRecord = null, verifyFocus = null }) {
   const preview = useMemo(() => readOnly || isPreviewQuery(), [readOnly]);
   const shellRef = useRef(null);
   const [api, setApi] = useState(null);
@@ -192,6 +196,28 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const apiRef = useRef(null);
   const themeCheckTimer = useRef(0);
   const saveTimer = useRef(0);
+  /**
+   * What this card was created to point at (1.5.1), and what it resolved to.
+   *
+   * `focusRecord` is the backend's description of one committed change. It is
+   * resolved against the scene on the canvas *now*, so a target that has since
+   * been deleted drops out and the rest still frames. Nothing here selects
+   * anything: the highlight is a view-state field the editor paints and the
+   * board never stores.
+   */
+  const [focusState, setFocusState] = useState(null);
+  const focusHighlightTimer = useRef(0);
+  /**
+   * Bumped every time a scene is painted onto the canvas from outside.
+   *
+   * `count` cannot stand in for this: it counts what `onChange` hands over,
+   * which includes tombstones, so deleting an element leaves it unchanged and
+   * a locate strip resolved from it would keep offering to point at something
+   * that is gone. A repaint is the moment the scene really changed.
+   */
+  const [sceneEpoch, setSceneEpoch] = useState(0);
+  const remoteGate = useRef(null);
+  if (!remoteGate.current) remoteGate.current = createRemoteGate();
   const session = useRef(null);
   if (!session.current) session.current = createBoardSession(saveBoardScene);
   const readyToEdit = useRef(false);
@@ -222,6 +248,27 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    * A scene captured for one board can never be written to another.
    */
   const loadedBoardId = useRef(null);
+  /**
+   * The board the editor's undo/redo stacks describe.
+   *
+   * Not the same thing as `loadedBoardId`: deleting a board nulls that id while
+   * the stacks are still full of its deltas, and a stack that outlives its board
+   * is exactly what applied a foreign image to the next board (1.5.1). Kept in
+   * its own ref so the two can disagree on purpose.
+   */
+  const historyOwner = useRef(null);
+  /**
+   * Set once the editor refused to drop another board's undo stacks (1.5.2).
+   *
+   * A failed clear means the stacks may still describe the board that left, so
+   * the canvas stops being editable and saveable until the page is reloaded:
+   * the reload entry rebuilds the editor from the saved board (and the local
+   * draft backup) with empty history. The ref is read synchronously by
+   * `onChange` / `flush` / late async completions; the state drives the banner
+   * and `viewModeEnabled`.
+   */
+  const historyBlockedRef = useRef(null);
+  const [historyBlocked, setHistoryBlocked] = useState(null);
   /**
    * The title of the board on the canvas, for the save dialog's suggested name.
    *
@@ -380,6 +427,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     } finally {
       applyingScene.current = false;
     }
+    // The canvas now shows this scene, so anything resolved against the previous
+    // one — the locate strip's targets, most of all — has to be resolved again.
+    setSceneEpoch((epoch) => epoch + 1);
 
     // Put the theme back after the paint, not before it.
     //
@@ -419,6 +469,85 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     // it this callback keeps the theme it was created with, and keeps
     // re-asserting a stale background long after the app has gone dark.
   }, [preview, reconcileTheme]);
+
+  /**
+   * Close the editable canvas after a failed history clear (1.5.2).
+   *
+   * Fail closed: no new edits are captured, no pending/future save may write,
+   * readyToEdit is dropped, and the local draft backup is written out so a
+   * reload can offer it back. The reload entry is the only way out; rebuilding
+   * the editor from the saved scene is what a reload does.
+   */
+  const blockEditingForHistory = useCallback((next, reason, previousDraft) => {
+    if (preview) return;
+    if (!historyBlockedRef.current) {
+      historyBlockedRef.current = { boardId: next, reason, draft: previousDraft };
+    }
+    readyToEdit.current = false;
+    clearTimeout(saveTimer.current);
+    clearTimeout(retryTimer.current);
+    // Keep whatever is on the canvas recoverable: the draft backup is the one
+    // copy a reload can put back.
+    const draft = historyBlockedRef.current.draft;
+    if (draft) {
+      void draftStore.current.put(draft, draftOwner.current).catch(() => {});
+    }
+    setHistoryBlocked((current) => current ?? { boardId: next, reason });
+    track("board:history-blocked", { boardId: next, reason });
+  }, [preview]);
+
+  /**
+   * Leave the blocked page through a real reload.
+   *
+   * A page reload is the safe rebuild: `initialData` is a promise resolved once
+   * for the original board, so remounting <Excalidraw> in place could repaint a
+   * stale board. A reload reads the saved scene fresh, instantiates a new
+   * editor whose history is empty, and the local draft backup (written above)
+   * stays available for recovery.
+   */
+  const reloadAfterHistoryBlock = useCallback(async () => {
+    const draft = historyBlockedRef.current?.draft;
+    if (draft) {
+      try { await draftStore.current.put(draft, draftOwner.current); } catch {
+        setHistoryBlocked(current => ({ ...current, backupFailed: true }));
+        return;
+      }
+    }
+    window.location.reload();
+  }, []);
+
+  /**
+   * Make the editor's history describe `nextBoardId`, or close the canvas.
+   *
+   * Called at every moment a board becomes the one on the canvas. A *different*
+   * board means the stacks belong to a board the user has left, and applying one
+   * of its deltas here would write that board's elements — images and file bytes
+   * included — into this board's file. The same board leaves the stacks alone:
+   * they are the user's own work on this board, and a remote edit must stay
+   * undoable.
+   *
+   * 1.5.2: `same` and `failed` are distinguished. A failed clear blocks editing
+   * and saving (`blocked`); once blocked, every later call — including a late
+   * request for the old owner board — answers `blocked`, never `same`.
+   *
+   * Returns "same" | "cleared" | "blocked".
+   */
+  const syncHistoryOwner = useCallback((nextBoardId, previousDraft) => {
+    const next = typeof nextBoardId === "string" && nextBoardId ? nextBoardId : null;
+    const state = { owner: historyOwner.current, blocked: Boolean(historyBlockedRef.current) };
+    const result = applyBoardHistory(state, next, apiRef.current);
+    if (result.status === "same") return "same";
+    if (result.status === "blocked") {
+      if (result.reason !== "already-blocked") {
+        console.warn("[excalidraw] board history could not be cleared; closing the editable canvas:", result.reason);
+      }
+      blockEditingForHistory(next, result.reason, previousDraft);
+      return "blocked";
+    }
+    historyOwner.current = result.owner;
+    track("board:history-cleared", { boardId: next });
+    return "cleared";
+  }, [blockEditingForHistory]);
 
   /**
    * Fit a freshly loaded board to the card.
@@ -519,6 +648,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     clearTimeout(saveTimer.current);
     clearTimeout(retryTimer.current);
     readyToEdit.current = false;
+    const previousDraft = session.current.state.draft;
     session.current.detach();
     loadedBoardId.current = null;
     setActiveId(null);
@@ -529,6 +659,10 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     setSaveState("saved");
     setCount(0);
     applyRemoteScene({ elements: [], appState: { viewBackgroundColor: "#ffffff" }, files: {} });
+    // The board that was just deleted still owns the stacks. Leaving them here
+    // would let an undo on the *next* board apply a delta for a board whose
+    // file no longer exists.
+    syncHistoryOwner(null, previousDraft);
     if (preview) {
       setDeletedTarget(id);
       return;
@@ -540,7 +674,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       if (token === loadToken.current && !loadedBoardId.current && next) void switchToRef.current?.(next.id);
     }).catch(() => setNotice({ label: "画板列表", value: "读取失败", delta: "删除后没能取得其他画板", tone: "danger" }));
     track("board:deleted-elsewhere", { boardId: id });
-  }, [preview, applyRemoteScene]);
+  }, [preview, applyRemoteScene, syncHistoryOwner]);
 
   const pullRemote = useCallback(
     async (reason, opts = {}) => {
@@ -567,6 +701,13 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // `knownRev`: the revision check is what keeps this page from repainting
         // itself on every save signal.
         if (!opts.force && board.rev === session.current.state.rev) return;
+        // Text composition and pointer drags can precede onChange. Discard this
+        // response and re-read after editing so an old scene cannot land later.
+        if (!preview && reason !== "initial" && lease.boardId === target && remoteGate.current.defer(
+          () => loadedBoardId.current === target && session.current.valid(lease),
+          () => session.current.state.saving || editing(apiRef.current?.getAppState?.()),
+          () => void pullRemote("deferred"),
+        )) return;
         if (session.current.state.saving) return;
         const decision = session.current.remote(board, lease);
         if (decision === "stale" || decision === "unchanged") return;
@@ -575,12 +716,19 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           setConflictDraft(session.current.state.draft);
           return;
         }
+        const previousDraft = session.current.state.draft;
         session.current.adopt(board);
         // Read once per board that lands, and only here: these two are the only
         // moments a board becomes the one on the canvas.
         currentTitleRef.current = board.title || target;
         applyRemoteScene(board.scene, { refreshStickyNotes: reason !== "initial" });
-        readyToEdit.current = true;
+        // On the first paint nothing has been drawn yet, so the stacks are empty
+        // and the owner only has to be recorded. A later pull is the same board
+        // again — `applyBoardHistory` keeps the user's own undo steps there.
+        const history = syncHistoryOwner(target, previousDraft);
+        // A failed history clear closes the editable canvas: a late pull that
+        // lands after the block must not flip readyToEdit back on.
+        readyToEdit.current = history !== "blocked" && !historyBlockedRef.current;
         setLoadingScene(false);
         setLoadError(null);
         setDeletedTarget(null);
@@ -620,7 +768,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         if (!preview) track("board:load-failed", { boardId: target, reason: reason || "updated", error: message.slice(0, 200) });
       }
     },
-    [applyRemoteScene, fitSceneToContent, offerRecovery, detachDeletedBoard, preview],
+    [applyRemoteScene, fitSceneToContent, offerRecovery, detachDeletedBoard, preview, syncHistoryOwner],
   );
 
   /**
@@ -689,6 +837,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   }, []);
 
   const flush = useCallback(async () => {
+    // Fail closed: once the editor history could not be isolated, nothing on
+    // this canvas may be written to any board file.
+    if (historyBlockedRef.current) return { ok: false, kind: "blocked" };
     setSaveState("saving");
     const savingBoard = loadedBoardId.current;
     const result = await session.current.flush();
@@ -772,6 +923,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
 
   /** Conflict resolution: keep ours and overwrite, deliberately. */
   const takeLocal = useCallback(async () => {
+    // Fail closed: a forced overwrite is still a save and must not bypass the
+    // history-isolation block.
+    if (historyBlockedRef.current) return;
     if (session.current.state.saving || resolvingConflict.current) return;
     const draft = session.current.state.draft ?? conflictDraft;
     if (!draft) return;
@@ -850,6 +1004,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         }
       }
       if (preview) return; // a read-only preview never writes
+      // Fail closed after a history-clear failure: no capture, no draft from
+      // this canvas, no save.
+      if (historyBlockedRef.current) return;
       if (applyingScene.current || !readyToEdit.current || appState?.isLoading) return;
       // Tag the draft with the board it came from, so a switch between capture
       // and flush can never reassign it. See `loadedBoardId`.
@@ -889,6 +1046,12 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     async (next) => {
       // A failed switch must not invalidate a forced save that is still in flight.
       if (!next || resolvingConflict.current) return false;
+      // Blocked after a failed history clear: switching boards is not a way
+      // around the closed canvas; the reload entry is.
+      if (historyBlockedRef.current) {
+        setNotice({ label: "切换", value: "已暂停编辑", delta: "无法隔离撤销历史，请先重新加载", tone: "warning" });
+        return false;
+      }
       const token = ++loadToken.current;
       session.current.invalidate();
       // Persist whatever the board being left has pending before walking away.
@@ -901,6 +1064,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       } while (session.current.dirty());
       readyToEdit.current = false;
       setLoadingScene(true);
+      let historyStatus = "same";
       try {
         const board = await loadBoard(next);
         // A newer switch started while this one was loading: abandon this result
@@ -922,6 +1086,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // A different board is a different save history; inheriting the other
         // one's retry count would silence this board's retries for no reason.
         retryCount.current = 0;
+        const previousDraft = session.current.state.draft;
         session.current.adopt(board);
         setConflictDraft(null);
         setRecoverableDraft(null);
@@ -933,6 +1098,13 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         currentTitleRef.current = board.title || next;
         setActiveId(next);
         applyRemoteScene(board.scene);
+        // The editor is reused across boards, so the stacks still hold the
+        // previous board's deltas — including a pasted image and its file
+        // bytes. Drop them now that a different board owns the canvas, before
+        // the user can press Ctrl+Z (1.5.1). If that fails the canvas is closed
+        // (1.5.2): the scene stays visible read-only with the reload banner.
+        historyStatus = syncHistoryOwner(next, previousDraft);
+        if (historyStatus === "blocked") return false;
         setCount(board.scene.elements.length);
         // A switch is a new board, so it gets framed; see `fitSceneToContent` for
         // why this is not done on every repaint.
@@ -959,11 +1131,13 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           const hasAdoptedBoard = session.current.state.boardId !== null
             && loadedBoardId.current === session.current.state.boardId;
           readyToEdit.current = hasAdoptedBoard;
+          // 1.5.2 fail-closed: a failed history clear keeps the canvas read-only.
+          if (historyStatus === "blocked" || historyBlockedRef.current) readyToEdit.current = false;
           setLoadingScene(Boolean(loadedBoardId.current) && !hasAdoptedBoard);
         }
       }
     },
-    [applyRemoteScene, fitSceneToContent, flush, offerRecovery],
+    [applyRemoteScene, fitSceneToContent, flush, offerRecovery, syncHistoryOwner],
   );
 
   const activeIdRef = useRef(activeId);
@@ -1093,7 +1267,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           const adopted = session.current.state.boardId;
           if (adopted && adopted === loadedBoardId.current) await switchBoard(adopted);
         }).finally(() => {
-          readyToEdit.current = session.current.state.boardId !== null;
+          // A failed history clear closes the canvas: a late initial load must
+          // not re-open editing after the block (1.5.2).
+          readyToEdit.current = session.current.state.boardId !== null && !historyBlockedRef.current;
           setLoadingScene(Boolean(loadedBoardId.current) && !readyToEdit.current);
         });
       })
@@ -1126,7 +1302,8 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       // full read and parse on the backend — for an answer it already had. `pulse`
       // is null when the signal read failed, and that fallback must still pull.
       if (pulse?.boardId && pulse.boardId !== loadedBoardId.current) return;
-      if (session.current.state.saving) return; // CAS completion reports any competing write.
+      // A concurrent patch may land after the save commits but before its
+      // response arrives. Let pullRemote recheck the revision after the save.
       // Skip our own write without pulling. The signal carries the revision it
       // belongs to, so the comparison costs one small storage read — while
       // `pullRemote` would fetch the entire scene only to discover the revision
@@ -1151,6 +1328,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
    */
   useEffect(() => {
     return () => {
+      remoteGate.current.clear();
       clearTimeout(saveTimer.current);
       clearTimeout(themeCheckTimer.current);
       clearTimeout(retryTimer.current);
@@ -1171,6 +1349,13 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
   const handleCommand = useCallback(
     async (command) => {
       const kind = command?.kind;
+      // Blocked after a failed history clear: the canvas is closed, so panel
+      // commands that would save, delete or switch must not bypass it.
+      if (historyBlockedRef.current) {
+        if (kind === "export") await handleExport(command.format);
+        else if (!preview) setNotice({ label: "操作", value: "已暂停编辑", delta: "无法隔离撤销历史，请先重新加载", tone: "warning" });
+        return;
+      }
       if (kind === "delete") {
         const id = command.boardId;
         if (id !== loadedBoardId.current) return;
@@ -1185,7 +1370,10 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         } catch (error) {
           setNotice({ label: "删除", value: "未完成", delta: String(error.message), tone: "danger" });
         } finally {
-          if (loadedBoardId.current === id) { readyToEdit.current = true; setLoadingScene(false); }
+          if (loadedBoardId.current === id) {
+            readyToEdit.current = !historyBlockedRef.current;
+            setLoadingScene(false);
+          }
         }
         return;
       }
@@ -1206,7 +1394,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         await handleExport(command.format);
       }
     },
-    [switchTo, handleExport, flush, detachDeletedBoard, focusCanvas],
+    [switchTo, handleExport, flush, detachDeletedBoard, focusCanvas, preview],
   );
 
   /**
@@ -1449,6 +1637,73 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     return () => clearTimeout(timer);
   }, [api, host, preview, count]);
 
+  /**
+   * Resolve what this card points at, against the scene that is on the canvas.
+   *
+   * Re-resolved whenever the canvas repaints, because the board can move on
+   * after the change this card was created for: a target can be deleted, or
+   * the card can be switched to another board entirely, in which case the
+   * record describes a board that is not on screen and the strip goes away
+   * rather than pointing at the wrong thing.
+   */
+  useEffect(() => {
+    if (!preview || !api || !focusRecord) {
+      setFocusState(null);
+      return;
+    }
+    const editor = apiRef.current;
+    if (!editor) return;
+    if (focusRecord.boardId !== loadedBoardId.current) {
+      setFocusState(null);
+      return;
+    }
+    const resolved = resolveFocusTargets(
+      editor.getSceneElements?.() ?? [],
+      focusRecord,
+      session.current.state.rev,
+    );
+    setFocusState({ ...resolved, summary: describeFocus(resolved, focusRecord) });
+  }, [api, preview, focusRecord, sceneEpoch]);
+
+  /**
+   * Frame the change and mark it, on this card only.
+   *
+   * The highlight is `appState.elementsToHighlight`, which the editor paints
+   * and never stores: no element is created, no revision moves, nothing enters
+   * an undo stack. It clears itself, so a card left open does not keep a stale
+   * outline over a board that has moved on.
+   */
+  const locateChange = useCallback(async () => {
+    const editor = apiRef.current;
+    if (!editor || !focusState?.ok || !focusRecord || !verifyFocus) return;
+    if (!await verifyFocus(focusRecord) || editor !== apiRef.current ||
+        focusRecord.boardId !== loadedBoardId.current) return;
+    // Viewport range is the direct targets plus their bound labels only. Linked
+    // elements are reported as a count; one far-away linked arrow must not
+    // shrink the framing of the actual edit (1.5.2).
+    const current = resolveFocusTargets(editor.getSceneElements?.() ?? [], focusRecord, session.current.state.rev);
+    const live = current.targets;
+    if (!current.ok || !live.length) return;
+    if (typeof editor.setViewport === "function") {
+      // `scale-down` centres the target without zooming past 100%, so pointing
+      // at one node never turns into an extreme close-up of a corner.
+      editor.setViewport({ target: live, fit: "scale-down", animation: true });
+    }
+    clearTimeout(focusHighlightTimer.current);
+    editor.updateScene({
+      appState: { elementsToHighlight: live },
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+    focusHighlightTimer.current = setTimeout(() => {
+      apiRef.current?.updateScene?.({
+        appState: { elementsToHighlight: null },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    }, 6000);
+  }, [focusState, focusRecord, verifyFocus]);
+
+  useEffect(() => () => clearTimeout(focusHighlightTimer.current), []);
+
   // `data-preview` lets CSS strip Excalidraw's editor chrome in the read-only
   // preview only. A data attribute rather than a class, so it cannot collide with
   // a class Excalidraw sets on this same node.
@@ -1477,7 +1732,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         /* An in-chat preview must not accept edits: the user drew nothing here,
            and a card that looks editable but silently discards input is worse
            than one that is visibly read-only. */
-        viewModeEnabled={preview || loadingScene || !activeId}
+        viewModeEnabled={preview || loadingScene || !activeId || Boolean(historyBlocked)}
         /* The preview hides the editor's default UI outright: its toolbar,
            menus, footer and sidebars are editing affordances a read-only card
            should not offer. The canvas still renders and stays navigable. */
@@ -1496,6 +1751,21 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           },
         }}
       />
+      {preview && focusState && (
+        <ChangeFocusBar
+          summary={focusState.summary}
+          canLocate={focusState.ok}
+          note={focusState.ok ? null : "目标已不在画板上"}
+          onLocate={locateChange}
+          onFit={zoomFit}
+        />
+      )}
+      {!preview && historyBlocked && (
+        <div className="board-banner board-banner--warn" role="alert" data-history-blocked={historyBlocked.reason || "cleared-failed"}>
+          <span>无法清空撤销历史，已暂停编辑与保存，避免把上一块画板的内容写进当前画板。{historyBlocked.backupFailed ? "本地草稿备份失败，已取消重新加载。请保留页面并重试。" : ""}</span>
+          <button type="button" className="board-banner__btn" onClick={() => { void reloadAfterHistoryBlock(); }}>重新加载</button>
+        </div>
+      )}
       {preview && deletedTarget && (
         <div role="status" style={{ position: "absolute", inset: 0, display: "grid", placeContent: "center", textAlign: "center", background: "var(--color-background, #fff)", zIndex: 5 }}>
           <p>原画板已删除</p>

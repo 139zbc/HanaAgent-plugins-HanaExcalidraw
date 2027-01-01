@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-excalidraw",
   "name": "白板",
-  "version": "1.4.15",
+  "version": "1.5.2",
   "description": "把 Excalidraw 嵌进 HanaAgent：你在画板上直接画，Agent 也能创建和编辑同一块画板。",
   "entry": "index.js",
   "icon": "assets/icon.png",
@@ -30,13 +30,6 @@
         },
         "cardForm": "structural",
         "titleMode": "show",
-        "detached": {
-          "route": "/standalone.html"
-        },
-        "detachedDefaultSize": {
-          "width": 1440,
-          "height": 900
-        },
         "face": {
           "image": "assets/cover.png"
         }

@@ -4,7 +4,7 @@
 
 - 仓库：<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw>
 - 宿主项目 HanaAgent：<https://github.com/liliMozi/openhanako>
-- App id `hana-excalidraw` ｜ 版本 `1.5.2` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
+- App id `hana-excalidraw` ｜ 版本 `1.5.5` ｜ 最低宿主版本 `0.1028.0` ｜ Manifest `manifestVersion: 2`
 
 安装包见仓库 [Releases](<https://github.com/139zbc/HanaAgent-plugins-HanaExcalidraw/releases>)。
 
@@ -83,6 +83,12 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 **判断标准：这个词会跟着图形动吗？会就用 `label`，不会才用独立 `text`。** 分支上的「是」写成独立文字看起来对，但它只是一串坐标——你一拖框，它就留在原地对着一条已经跑掉的线。
 
+### 局部编辑协议（1.5.5）
+
+- 每张画板的读取和预演凭证各保留 8 个，当前实例合计最多 128 个，5 分钟过期。成功提交会消耗预演凭证。请求超时先回读，不要重复提交。
+- update 的 set.label 传 null 可清除绑定标签，不能同时设置标签样式。clean 传 false 保持原有手绘程度。错误保留 code 与从零计数的 opIndex，补充 reason。有具体操作位置时另给从一计数的 opNumber。
+- 首次加载可传空 knownStamp 获取文件标记，后续请求同时携带 knownRev 和已接受的标记。两个窗口可分别发现同版本改写。旧客户端仍可只传版本，遇到歧义会收到完整画板。
+
 ## 技能
 
 随包自带一份 skill：`skills/excalidraw/SKILL.md`（`name: excalidraw`），安装后自动注册，无需额外配置。
@@ -140,7 +146,7 @@ npm run validate     # 官方静态校验
 - `@hana/app-sdk` 与 `@hana/plugin-sdk` 由 HanaAgent 发行版以 `.tgz` 携带（`<HANA_HOME>/skills/hana-app-creator/assets/sdk/`）。`package.json` 用 `file:./sdk/…` 引用它们，而 `sdk/` 不入库；`npm install` 会先跑 `preinstall`（`fetch-hana-sdk.mjs`）把这两个 tgz 从**你本机的 HanaAgent** 取到 `sdk/`，并把 `hana-app-sdk.tgz` 里的 `package/dist/*` 平铺解到 `sdk/`。前提只有一个：装了 HanaAgent。HanaAgent 装在非常规位置时用 `HANA_HOME=/path/to/.hanako npm install`，或手动执行 `npm run sdk:fetch`。
 - 也可以用 `npm ci`：已独立对官方源验证通过，但要求本机 `sdk/` 里的两个 `.tgz`（当前为 `@hana/app-sdk` 1.6.83-beta、`@hana/plugin-sdk` 0.0.0）与 `package-lock.json` 记录的版本和完整性哈希一致，不一致会直接失败。
 - 构建产物必须落在 `ui/`，宿主从 `/api/apps/hana-excalidraw/ui` 这个静态基址加载资源。
-- **`node_modules/` 不进打包产物**（v1.2.3 起）。运行期 SDK 由 `index.js` 从 `./sdk/app-contract/server-client.js` 解析，`node_modules` 退化为纯构建缓存。打包器不提供排除选项，所以打包要先 `robocopy` 到暂存目录（目录名必须字面等于 app id）并排除 `node_modules` 与 `.git`，别把源码根的临时件（如误生成的零字节文件）带进去，再对暂存目录打包。
+- 发布前先运行 `tests/verify-release.mjs` 构建并验证，再由 `tests/pack-runtime-150.mjs` 生成同名临时运行目录。运行入口为 `index.js`，SDK 从 `./sdk/app-contract/server-client.js` 起解析。暂存时检查依赖、哈希及工具注册，常规开发无需打包或安装。
 - 入口 html（`board.html` / `preview.html` / `sidebar.html` / `standalone.html`）必须放在**插件根目录**，不能进子目录，否则 manifest 里的 `route` 会指空。`standalone.html` 目前没有清单声明指向它：白板是 `realization: "page"` 的整页主卡，而宿主规定拆窗只适用于普通卡，所以 1.5.1 起不再声明 `detached`；文件与构建入口保留备用。
 - 校验脚本走宿主 app 工具链（`%HANA_APP_TOOLS_ROOT%\scripts\validate-app.mjs`）。
 
@@ -167,7 +173,11 @@ npm run validate     # 官方静态校验
 - **离线可用（但内核会探测外部字体地址）。** 卡片页面没有外网权限；字体（9 个族、234 个子集文件）与其他静态资源全部自托管，字体源为 `node_modules/@excalidraw/excalidraw/dist/prod/fonts`，构建原样拷到 `ui/assets/fonts/`；入口页把 `EXCALIDRAW_ASSET_PATH` 设为 `./assets/`，内核在其下拼 `fonts/<族>/<文件>.woff2`。内核为未内置 / 未使用字体仍会探测 `https://esm.sh/...` 等外部地址；实测这些探测会被拦截（零字节），已使用字体全部本地加载。不要理解为运行期完全不发起外部请求。
 - **`node_modules` 不随包携带**（v1.2.3 起），安装时不执行 `npm install`；运行期只依赖 App 自带的 `sdk/`。
 - **旧内核读不了新版画板。** `0.18.1` 及更早的内核读本版保存的画板会丢弃便签、导致便签标签脱离、绑定到便签的箭头断开，**不能声称无损回退**；升级前与回退前分别备份 `boards/`。
-- 当前 `1.4.2` 包由官方打包器输出 893 个文件、`20,928,616` 字节，内容为 `assets/`、`lib/`、`sdk/`、`skills/`、`ui/` 与根部的 `index.js` / `LICENSE` / `manifest.json` / `package.json`，不含 `node_modules` 与 `.git`。
+- `lib/render.js`、`lib/mermaid.js` 保留给早期存储握手的兼容回归。生产工具通过 `boardTasks.js` 使用任务队列，`mermaidSource.js` 仅处理输入校验和标题。
+
+### 预览记录维护
+
+历史卡片可能在几个月后重新打开。只读盘点可在白板项目目录运行 `node tests/preview-audit-155.mjs "<白板数据目录>"`，输出绑定、别名、定位、暂存和无法识别记录的计数。外部文件可能只有旁路身份，未匹配到明确画板 ID 的记录仅供核对，不能据此删除。正常写入只清理能确认归属的本次临时文件。
 
 ## 功能介绍
 
@@ -369,10 +379,10 @@ board_draw_mermaid  →  board_check（便宜：结构对不对）  →  board_r
 ├─ fetch-hana-sdk.mjs               # preinstall：从本机 HanaAgent 取 SDK tgz 到 sdk/，并平铺解出 sdk/app-contract/
 ├─ ui/                              # 构建产物（npm run build 生成，不入库，入包）
 ├─ node_modules/                    # 依赖（纯构建缓存，不入库，也不入包）
-└─ sdk/                             # HanaAgent SDK：tgz + 平铺解出的 dist（不入库，入包）
+└─ sdk/                             # 本机开发 SDK 和归档，发布时仅选取运行依赖
 ```
 
-`ui/`、`node_modules/`、`sdk/` 都不入版本库（见 `.gitignore`）；`sdk/` 由 `npm install` 的 `preinstall` 取回，打包时随 `assets/`、`lib/`、`skills/`、`ui/` 和根部四文件一起进包。
+`ui/`、`node_modules/` 和 `sdk/` 由本机构建流程准备。运行包仅保留所需 SDK、生产代码、许可、界面与元数据。构建脚本及开发依赖仅在源码目录使用。
 
 ## 开发期环境变量与排障
 

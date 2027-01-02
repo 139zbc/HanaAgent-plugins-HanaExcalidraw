@@ -1158,13 +1158,20 @@ function Sidebar() {
  * Mount
  * ------------------------------------------------------------------ */
 
+const diag = typeof window !== "undefined" ? window.__boardDiag : null;
+// Module evaluated. `mounted` is the mount truth the diagnostics report, and it
+// is only set once the root is found and render has been called.
+if (diag) diag.module = true;
 const host = $("sidebar");
 if (host) {
   createRoot(host).render(<Sidebar />);
+  if (diag) diag.mounted = true;
   track("panel:mounted", { route: "sidebar" });
 } else if (typeof window !== "undefined") {
   // A page that cannot mount its own root has nothing to report on, so it says
-  // so in the one place that is left: the document title.
-  window.__boardDiag = { sidebar: "no #sidebar root" };
+  // so in the one place that is left: the document title. The shared record is
+  // kept — replacing it would drop the fields and the arrays its listeners
+  // write to; `mounted` stays false, which is the truth.
+  if (diag) diag.sidebar = "no #sidebar root";
   document.title = "白板侧栏 · 挂载失败";
 }

@@ -29,45 +29,10 @@
     <div id="sidebar">
       <div class="boot">侧栏正在启动…</div>
     </div>
-    <script>
-      /* The panel is a separate document from the card, so nothing here can see
-         the card's boot diagnostics. All it gets is a console and this object;
-         the reason is recorded in the same place, in case a blank panel is ever
-         reported as "the feature stopped working". */
-      (function () {
-        var diag = { inline: true, module: false, csp: [], errors: [] };
-        document.addEventListener("securitypolicyviolation", function (e) {
-          diag.csp.push((e.violatedDirective || "?") + " :: " + (e.blockedURI || e.sourceFile || "?"));
-        });
-        window.addEventListener("error", function (e) {
-          diag.errors.push(
-            String((e && (e.message || e.type)) || "unknown") +
-            (e && e.filename ? " @ " + e.filename : "") +
-            (e && e.lineno ? ":" + e.lineno : "")
-          );
-        });
-        window.addEventListener("unhandledrejection", function (e) {
-          var r = e && e.reason;
-          diag.errors.push("rejection: " + (r && (r.message || r) || r));
-        });
-        window.__boardDiag = diag;
-        setTimeout(function () {
-          if (window.__boardDiag) {
-            console.info(
-              "[excalidraw] sidebar diagnostics:",
-              "mounted=" + (diag.module ? "yes" : "no"),
-              "errors=" + (diag.errors.length ? diag.errors.join(" | ") : "(none)"),
-              "csp=" + (diag.csp.length ? diag.csp.join(" | ") : "(none)")
-            );
-          }
-        }, 1200);
-      })();
-    </script>
-    <script type="module">
-      // Report before the module graph is even requested, so "the module never
-      // ran" and "the module ran and threw" are distinguishable.
-      if (window.__boardDiag) window.__boardDiag.moduleRequested = true;
-    </script>
+    <script>window.__boardDiag = { inline: true, module: false, mounted: false, csp: [], errors: [], resources: [] };</script>
+    <!-- Shared by all four pages; classic script, first, so the record exists even
+         when the module graph never runs. No boot screen here: it logs to the console. -->
+    <script src="/bootDiagnostics.js" onerror="window.__boardDiag.errors.push('bootDiagnostics.js 未能加载')"></script>
     <script type="module" src="/src/sidebar.jsx"></script>
   </body>
 </html>

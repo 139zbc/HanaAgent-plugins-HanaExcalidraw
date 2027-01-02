@@ -75,7 +75,7 @@ export function canTakeRemote(state, lease, draft) {
 export function createBoardSession(save) {
   const state = {
     boardId: null, rev: 0, generation: 0, draft: null, conflict: false,
-    saving: null, baseline: null, sequence: 0,
+    saving: null, baseline: null, sequence: 0, stamp: null,
   };
   const session = {
     state,
@@ -89,15 +89,37 @@ export function createBoardSession(save) {
       state.draft = null;
       state.conflict = false;
       state.baseline = null;
+      state.stamp = null;
     },
     dirty() { return Boolean(state.draft || state.saving || state.conflict); },
-    adopt(board) {
+    /**
+     * Take a board read from disk as the one on the canvas.
+     *
+     * `stamp` (1.5.5) is the file stamp that came with that exact board object.
+     * It only certifies a file version while the revision on the canvas is
+     * unchanged: a save bumps the revision and the old stamp stops matching, so
+     * a later conditional pull refreshes it instead of claiming the wrong file.
+     */
+    adopt(board, stamp = null) {
       state.generation++;
       state.boardId = board.id;
       state.rev = board.rev;
+      state.stamp = typeof stamp === 'string' && stamp ? stamp : null;
       state.baseline = takeSnapshot(board.scene.elements, board.scene.appState, board.scene.files).snapshot;
       state.draft = null;
       state.conflict = false;
+    },
+    /** Replace the held stamp without touching the canvas (same content, new file). */
+    refreshStamp(stamp) {
+      if (typeof stamp !== 'string' || !stamp) return false;
+      state.stamp = stamp;
+      return true;
+    },
+    /** Whether a board read from disk says exactly what the canvas is based on. */
+    sameAsBaseline(board) {
+      if (!board?.scene || !state.baseline) return false;
+      const { snapshot } = takeSnapshot(board.scene.elements ?? [], board.scene.appState ?? {}, board.scene.files ?? {});
+      return sameSnapshot(snapshot, state.baseline);
     },
     // Called after Excalidraw normalizes a programmatically applied scene.
     setBaseline(elements, appState, files) {
@@ -166,10 +188,13 @@ export function createBoardSession(save) {
         snapshot, sequence: ++state.sequence };
       return true;
     },
-    remote(board, lease) {
+    remote(board, lease, { sameRev = false } = {}) {
       if (!session.valid(lease)) return 'stale';
       if (board.rev < state.rev) return 'stale';
-      if (board.rev === state.rev && state.boardId !== null) return 'unchanged';
+      // Same revision normally means "what we already show". `sameRev` says the
+      // caller has proof of a different file under that revision (1.5.5), so the
+      // board goes on to the conflict gate instead of being dropped here.
+      if (board.rev === state.rev && state.boardId !== null && !sameRev) return 'unchanged';
       if (session.dirty()) { state.conflict = true; return 'conflict'; }
       return 'accepted';
     },

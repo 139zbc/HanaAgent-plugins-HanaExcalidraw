@@ -16,6 +16,44 @@ export const DEFAULT_BOARD_ID = "main";
 const EMPTY_SCENE = { appState: { viewBackgroundColor: "#ffffff" }, elements: [] };
 
 /**
+ * The file stamp that came with each board object this window received (1.5.5).
+ *
+ * A revision alone cannot tell a replaced file from the one this window holds:
+ * the same `rev` can be written by an external editor, and the backend then
+ * answers a conditional pull with the whole board. A stamp names the exact file
+ * that was read (identity, size, times, revision), so naming it back is what
+ * lets the backend say which of the two it holds. It is kept per received board
+ * object, in this window only — never in storage, which other windows share,
+ * and never as a write credential (the backend rejects it as one too).
+ *
+ * Nothing here is required for the board to work: a window without a stamp (an
+ * older backend, or a response without one) falls back to the revision-only
+ * conditional pull it has always made.
+ */
+const boardStamps = new WeakMap();
+
+/** The stamp received with this exact board object, or null when there was none. */
+export function stampOfBoard(board) {
+  return board && typeof board === "object" ? (boardStamps.get(board) ?? null) : null;
+}
+
+/**
+ * The query string of a conditional pull.
+ *
+ * `knownStamp` is only added when this window actually holds one (an empty
+ * string included: that is the first pull, asking for the current stamp).
+ * Omitting it keeps the 1.5.4 contract — an older backend ignores an unknown
+ * parameter, and a newer one answers without a stamp and without the ambiguous
+ * same-revision shortcut.
+ */
+export function pullQuery(knownRev, knownStamp) {
+  const parts = [];
+  if (knownRev !== undefined && knownRev !== null) parts.push(`knownRev=${encodeURIComponent(String(knownRev))}`);
+  if (typeof knownStamp === "string") parts.push(`knownStamp=${encodeURIComponent(knownStamp)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+/**
  * Turn a backend error response into something a person can read.
  *
  * The routes answer `{ error }` with the real reason (for example an ambiguous
@@ -66,8 +104,12 @@ async function request(path, init) {
   return res.json();
 }
 
-export async function loadBoard(boardId = DEFAULT_BOARD_ID, signal) {
-  const data = await request(`/boards/${encodeURIComponent(boardId)}`, { signal });
+export async function loadBoard(boardId = DEFAULT_BOARD_ID, signal, { stamp = false } = {}) {
+  // `stamp: true` asks the backend to name the file it is handing over, so the
+  // caller can hold it for the next conditional pull. One extra empty parameter;
+  // an older backend ignores it and the response simply has no stamp.
+  const query = stamp ? "?knownStamp=" : "";
+  const data = await request(`/boards/${encodeURIComponent(boardId)}${query}`, { signal });
   return interpretPullResponse(data, boardId).board;
 }
 
@@ -81,7 +123,10 @@ export async function loadBoard(boardId = DEFAULT_BOARD_ID, signal) {
  * flag (an older backend that ignores `knownRev`) is a whole board, exactly what
  * an unconditional pull always returned.
  *
- * Pure, so the three answers can be tested without a host to fetch from.
+ * Pure, so the three answers can be tested without a host to fetch from. A
+ * stamped answer (1.5.5) also carries the `stamp` of the file that was read; it
+ * is registered against that exact board object and returned alongside it.
+ * Answers without a stamp return the same shape as before.
  */
 export function interpretPullResponse(data, boardId, knownRev) {
   const invalid = () => new Error('读取画板失败：响应格式无效');
@@ -95,7 +140,13 @@ export function interpretPullResponse(data, boardId, knownRev) {
   if (board === null) return { board: null };
   if (!board || board.id !== boardId || !Number.isSafeInteger(board.rev) || board.rev < 0
       || !Array.isArray(board.scene?.elements)) throw invalid();
-  return { board };
+  // `stamp` is only present when the request named one (1.5.5). Absent or
+  // unusable — an older backend, or a file whose identity could not be read —
+  // means no credential, never an error: the pull itself is still valid.
+  const stamp = typeof data.stamp === "string" && data.stamp ? data.stamp : null;
+  if (!stamp) return { board };
+  boardStamps.set(board, stamp);
+  return { board, stamp };
 }
 
 /**
@@ -106,9 +157,13 @@ export function interpretPullResponse(data, boardId, knownRev) {
  * and parses the file to find out; what this saves is the transfer and the
  * client-side parse of every element and image. Without `knownRev` (a forced
  * pull) this is an ordinary `GET /boards/:id`.
+ *
+ * `knownStamp` (1.5.5) names the exact file this window received: passing it is
+ * what lets the backend distinguish a file replaced under the same revision from
+ * the one on the canvas. Omit it (undefined) for the revision-only contract.
  */
-export async function loadBoardIfChanged(boardId, knownRev, signal) {
-  const query = knownRev === undefined || knownRev === null ? "" : `?knownRev=${encodeURIComponent(String(knownRev))}`;
+export async function loadBoardIfChanged(boardId, knownRev, signal, knownStamp) {
+  const query = pullQuery(knownRev, knownStamp);
   return interpretPullResponse(await request(`/boards/${encodeURIComponent(boardId)}${query}`, { signal }), boardId, knownRev);
 }
 

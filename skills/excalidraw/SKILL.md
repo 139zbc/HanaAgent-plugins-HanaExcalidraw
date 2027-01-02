@@ -5,7 +5,9 @@ description: 在 Hana 白板创建、读取、查找、编辑和预览 Excalidra
 
 # Excalidraw 白板
 
-## 选择操作路径（1.5.2）
+## 选择操作路径（1.5.5）
+
+使用 `board_list` 返回的 `id` 指定已有画板，勿将标题当作 ID。局部读取后核对 `boardId` 和 `title`。`query.types` 必须是非空字符串数组，例如 `["rectangle"]`。
 
 白板可由用户和 Agent 同时编辑。先判断用户要查看、预演还是实际修改。只要求查找、分析或给方案时不写入。只需几行文字就能说明时不主动建板。
 
@@ -67,13 +69,15 @@ description: 在 Hana 白板创建、读取、查找、编辑和预览 Excalidra
 {"boardId":"flow01","baseRev":42,"previewToken":"替换为本次预演凭据","ops":[{"op":"translate","scope":{"kind":"group","id":"g-review"},"dx":240,"dy":0}],"showPreview":true}
 ```
 
-支持框架外单层群组及普通框架整体移动。图框相交不代表从属，框内组不能单独平移。图片、笔迹、内部折线仅随受支持的范围平移。范围外的普通双点箭头可随动，**不自动避障**。组内箭头绑定外部节点、跨组跨框、嵌套、锁定、肘形路由或单端随动多段线可能阻断整批操作，以预演为准。不要解锁或重建图元来绕过限制。
+支持框架外单层群组及普通框架整体移动。图框相交不代表从属，框内组不能单独平移。整框移动时，归属明确的同组绑定文字随容器一起移动。图片、笔迹、内部折线仅随受支持的范围平移。范围外的普通双点箭头可随动，**不自动避障**。组内箭头绑定外部节点、跨组跨框、嵌套、锁定、肘形路由或单端随动多段线可能阻断整批操作，以预演为准。不要解锁或重建图元来绕过限制。
 
 ### 判断结果与恢复
 
 - `dryRun:true` 未写盘；`unchanged:true` 未产生变化。正式成功后报告新 `rev`，区分直接目标 `changedIds`、实际联动 `affectedIds` 和删除项 `removedIds`，不要把数组长度相加当作独立图元总数。
 - `showPreview:true` 只在实际修改成功时尝试附卡。用户点击「定位本次修改」后，卡片聚焦直接目标和绑定文字，临时高亮约 6 秒。纯删除、目标全部消失或卡片绑定不明时不定位。查看 `warnings`，**不能为补卡而重发已成功的写入**。
-- `PREVIEW_REQUIRED` 先预演。`REV_CONFLICT` 或 `FILE_CHANGED` 重新读取核实，整体移动重新预演。`UNSAFE_OP` 表示该操作不能安全合并。`INVALID_ARGUMENT` 检查参数互斥，`INVALID_QUERY` 检查查询内容。按 `opIndex` 和 `ids` 定位受限对象。
+- `PREVIEW_REQUIRED` 先预演。`REV_CONFLICT` 或 `FILE_CHANGED` 重新读取核实，整体移动重新预演。`UNSAFE_OP` 表示该操作不能安全合并。`INVALID_ARGUMENT` 检查参数互斥，`INVALID_QUERY` 检查查询内容。用 `reason` 判断原因。操作错误的 `opIndex` 从 0 起算，向用户说明时用从 1 起算的 `opNumber`。整批错误可能没有序号。
+- 要清除图形或连线的绑定标签，用 `{"op":"update","id":"a","set":{"label":null}}`。清除时勿同时设标签样式。更新时 `clean:false` 不复位手绘程度。
+- 每张板最多保留 8 个读取凭证和 8 个预演凭证，合计全局上限 128 个，有效期 5 分钟。提交成功后预演凭证即失效。凭证过期、被挤出或服务重启后重新读取或预演。提交结果不明时先回读。
 - 超时、断线、结果不明时回读版本、位置和成员再判断。相对位移重复执行会多移动一次，禁止盲目重发。
 
 ## 图元类型
@@ -101,7 +105,7 @@ description: 在 Hana 白板创建、读取、查找、编辑和预览 Excalidra
 | `fs` | 独立文字字号，默认 20 |
 | `ff` / `lff` | 独立文字 / 绑定标签的字体族 ID，补丁接受 1–10 的整数。未要求改字体时沿用现值 |
 | `from` / `to` | 起点、终点的形状 ID。仅 `arrow` 真正绑定；`line` 只在写入时计算端点。需要跟随但不显示箭头时用 `arrow` 配 `head:"none"` |
-| `pts` | `arrow/line` 的相对点列，首点 `[0,0]`。新建自由折线时指定原点和点列。修改已有箭头的绑定要用 `bind`，不能用 `update.set.pts` |
+| `pts` | `arrow/line` 的相对点列，首点 `[0,0]`。新建自由折线或只指定 `from`、`to` 其中一端时，必须给出 `x`、`y` 和至少两个点的 `pts`。修改已有箭头的绑定要用 `bind`，不能用 `update.set.pts` |
 | `head` | **仅 arrow/line**：终点箭头头部。`"none"` 表示不带箭头（arrow 仍是可绑定的，看起来就是一条线）；新建 `arrow` 的终点默认有箭头，`line` 默认无箭头。旧名 `dot` 会转成 `circle`。**基数箭头**（ER 图）：`cardinality_one` `cardinality_many` `cardinality_one_or_many` `cardinality_exactly_one` `cardinality_zero_or_one` `cardinality_zero_or_many`（旧名 `crowfoot_one`/`crowfoot_many`/`crowfoot_one_or_many` 会自动改写成对应的 `cardinality_*`）。也支持 `bar` `circle` `circle_outline` `triangle` `triangle_outline` `diamond` `diamond_outline` |
 | `startHead` | **仅 arrow/line**：起点箭头头部，取值同 `head`。基数箭头写在一端就用它 |
 | `lp` | **仅带 `label` 的 arrow/line**：标签在整条线上的位置，按弧长归一化，`0` 起点、`0.5` 中间、`1` 终点（默认中间）。`board_get` 给的 `lp` 原样带回去即可 |
@@ -183,7 +187,7 @@ flowchart TD
   B -->|否| D[格式错误]
 ```
 
-- 默认新建画板。仅在用户明确指定已有画板时传 `boardId`，先读板确认目标。`mode:"append"` 追加在下方；`mode:"replace"` 会清空原图，只在用户明确要求整体替换时使用。避免为调整排版重复追加。
+- 默认新建画板。仅在用户明确指定已有画板时传 `boardId`，先读板确认目标。`mode:"append"` 在下方追加，新图元排在已有图层上方，保留原图元顺序；`mode:"replace"` 会清空原图，只在用户明确要求整体替换时使用。避免为调整排版重复追加。
 - 转换后检查实际结果。原生图元可读回后按支持范围编辑，ID 由转换器生成。若 `fallback:"image"`（如甘特图、思维导图等可能降级），整图是嵌入图片。不能用补丁逐节点编辑或单独移动、缩放、替换图片。需要改内容时取得 Mermaid 源文，确认新建或替换范围再转换。
 
 ## 自检、预览与页面任务

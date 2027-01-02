@@ -202,11 +202,14 @@ const PLATE_STYLE = {
  * board with a `role="status"` strip and offers retry / pick again.
  */
 async function main() {
+  // Module evaluated — separate from `mounted`, which is set once a root exists
+  // and rendering has started.
+  if (window.__boardDiag) window.__boardDiag.module = true;
   const root = document.getElementById("root");
   if (!root) return;
-  if (window.__boardDiag) window.__boardDiag.module = true;
   hana.ready();
   const reactRoot = createRoot(root);
+  if (window.__boardDiag) window.__boardDiag.mounted = true;
   // The plate is absolutely positioned, and the only ancestor that can anchor
   // it is this root — without `relative` it measures against the iframe's
   // initial containing block and drifts when the host resizes the card.

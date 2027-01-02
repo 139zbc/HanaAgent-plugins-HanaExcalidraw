@@ -31,6 +31,7 @@ import {
   subscribeBoardCommand,
   subscribeBoardPulse,
   switchBoard,
+  stampOfBoard,
   uploadExport,
 } from "./boardClient.js";
 import {
@@ -688,7 +689,14 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // that has not moved is answered with a tiny `{ unchanged: true }`
         // instead of the whole scene. Forced pulls (first paint, after a Mermaid
         // commit) always ask for the scene: they are about to paint it.
-        const pulled = await loadBoardIfChanged(target, opts.force ? undefined : session.current.state.rev, opts.signal);
+        //
+        // Along with the revision this window names the file stamp it received
+        // (1.5.5): a file replaced under the same revision cannot be told apart by
+        // the number alone. A forced pull carries `knownStamp=` (empty) so the
+        // next conditional pull has a stamp to name.
+        const knownRev = opts.force ? undefined : session.current.state.rev;
+        const knownStamp = opts.force ? "" : (session.current.state.stamp ?? undefined);
+        const pulled = await loadBoardIfChanged(target, knownRev, opts.signal, knownStamp);
         if (opts.signal?.aborted) return;
         if (!session.current.valid(lease)) return;
         if (pulled.unchanged) return;
@@ -697,10 +705,27 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           detachDeletedBoard(target);
           return;
         }
-        // Still here for a whole-board answer from an older backend that ignores
-        // `knownRev`: the revision check is what keeps this page from repainting
-        // itself on every save signal.
-        if (!opts.force && board.rev === session.current.state.rev) return;
+        const stamp = typeof pulled.stamp === "string" && pulled.stamp ? pulled.stamp : null;
+        const state = session.current.state;
+        // A whole board at the revision already on the canvas is normally the
+        // echo of a backend that ignores `knownRev` — drop it, or every save
+        // signal would repaint the canvas. It is only known to be a *different
+        // file* when the backend answers the stamp this window named with another
+        // one (1.5.5): the file under this revision was replaced.
+        let sameRevChange = false;
+        if (!opts.force && board.rev === state.rev) {
+          const held = state.stamp;
+          if (!stamp || !held || stamp === held) return;
+          // Same bytes, new file identity (this window's own save, or a backend
+          // that just started): refresh the stamp without repainting. Anything
+          // else is a real change at an unchanged revision and goes on to the
+          // conflict gate below, where an unsaved draft is never overwritten.
+          if (session.current.sameAsBaseline(board)) {
+            session.current.refreshStamp(stamp);
+            return;
+          }
+          sameRevChange = true;
+        }
         // Text composition and pointer drags can precede onChange. Discard this
         // response and re-read after editing so an old scene cannot land later.
         if (!preview && reason !== "initial" && lease.boardId === target && remoteGate.current.defer(
@@ -709,7 +734,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           () => void pullRemote("deferred"),
         )) return;
         if (session.current.state.saving) return;
-        const decision = session.current.remote(board, lease);
+        const decision = session.current.remote(board, lease, { sameRev: sameRevChange });
         if (decision === "stale" || decision === "unchanged") return;
         if (decision === "conflict") {
           clearTimeout(saveTimer.current);
@@ -717,7 +742,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
           return;
         }
         const previousDraft = session.current.state.draft;
-        session.current.adopt(board);
+        session.current.adopt(board, stamp);
         // Read once per board that lands, and only here: these two are the only
         // moments a board becomes the one on the canvas.
         currentTitleRef.current = board.title || target;
@@ -908,9 +933,9 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
     // return, before adopt / apply / remove.
     const draft = session.current.state.draft;
     try {
-      const board = await loadBoard(loadedBoardId.current);
+      const board = await loadBoard(loadedBoardId.current, undefined, { stamp: true });
       if (!board || resolvingConflict.current || !canTakeRemote(session.current.state, lease, draft)) return;
-      session.current.adopt(board);
+      session.current.adopt(board, stampOfBoard(board));
       applyRemoteScene(board.scene, { refreshStickyNotes: true });
       setConflictDraft(null);
       setSaveFailure(null);
@@ -1066,7 +1091,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
       setLoadingScene(true);
       let historyStatus = "same";
       try {
-        const board = await loadBoard(next);
+        const board = await loadBoard(next, undefined, { stamp: true });
         // A newer switch started while this one was loading: abandon this result
         // rather than painting a board the user already left.
         if (token !== loadToken.current) {
@@ -1087,7 +1112,7 @@ export default function ExcalidrawBoard({ boardId = DEFAULT_BOARD_ID, readOnly =
         // one's retry count would silence this board's retries for no reason.
         retryCount.current = 0;
         const previousDraft = session.current.state.draft;
-        session.current.adopt(board);
+        session.current.adopt(board, stampOfBoard(board));
         setConflictDraft(null);
         setRecoverableDraft(null);
         setSaveFailure(null);

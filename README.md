@@ -18,6 +18,10 @@ AI 画图的老问题是画完就断：图在对话框里，改不了、存不�
 
 一句话验收：**你说「画个用户注册流程图」，画板上出现这张图；你接着在上面手绘；再说「把审批那步挪到登录之后」，图真的动了，而你画的东西还在。**
 
+| 对话里的预览卡片 | 白板主界面 |
+| --- | --- |
+| ![对话里的白板预览卡片，卡片底部可定位本次改动、查看全图、缩放](docs/screenshots/preview-card.png) | ![白板主界面，左侧管理画板，中间是 Excalidraw 画布](docs/screenshots/board.png) |
+
 ## 工具
 
 共 12 个工具，名称与参数以 `lib/tools.js` 和 `lib/patchProtocol.js` 为准，分三组。
@@ -381,6 +385,7 @@ board_draw_mermaid  →  board_check（便宜：结构对不对）  →  board_r
 │                                   #       任务表、外部 ID、Mermaid 输入、预览卡
 ├─ src/                             # 前端：ExcalidrawBoard.jsx、各页面入口、Mermaid/渲染桥、样式
 ├─ public/bootDiagnostics.js        # 四个页面共用的启动诊断（经典脚本，构建时原样发布）
+├─ docs/screenshots/                # README 用的界面截图，不进安装包
 ├─ skills/excalidraw/SKILL.md       # 随包 skill
 ├─ assets/                          # 应用图标与卡片封面（封面由构建拷进 ui/assets/）
 ├─ package.json / package-lock.json / vite.config.mjs
